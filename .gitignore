@@ -6,7 +6,9 @@ venv/
 build/
 dist/
 trilobite-data/
+trilobite-data_for_calib/
 probe_out/
+analysis/
 .pytest_cache/
 .ruff_cache/
 *.npy

@@ -121,6 +121,14 @@ class RecordingArmRequest(RecordingPlanRequest):
     # which is step 3 of the plan's bench test.
     frames: int | None = None
     slots: int | None = None
+    # Per request, never remembered, like internal_ok: arm even though a head's
+    # MLA alignment is flagged as unverified. The journal records that it was
+    # overridden.
+    allow_unverified_alignment: bool = False
+
+
+class AlignmentConfirmRequest(BaseModel):
+    note: str | None = None
 
 
 class RecordingSaveRequest(BaseModel):
@@ -450,6 +458,29 @@ def create_app(application: Application) -> FastAPI:
             ),
         }
 
+    @api.get("/api/alignment")
+    def read_alignment() -> dict[str, Any]:
+        """Whether each head's MLA alignment may be relied on."""
+        return {cid: cam.alignment_record()
+                for cid, cam in application.cameras.items()}
+
+    @api.post("/api/alignment/{cam_id}/confirm")
+    def confirm_alignment(cam_id: str, body: AlignmentConfirmRequest
+                          ) -> dict[str, Any]:
+        """The operator's statement that this head's grid has been CHECKED
+        against the imagery.
+
+        After a sensor change the saved alignment is not restored, and until
+        someone says otherwise the grid is treated as unverified and calibration
+        recordings are refused. Editing the grid does not clear that: a partial
+        re-alignment is exactly what it exists to catch. This does, and the
+        note and time are recorded in every sidecar and journal afterwards.
+        """
+        cam = _cam(cam_id)
+        out = cam.confirm_alignment(body.note)
+        application.mark_dirty()
+        return out
+
     @api.get("/api/orientation/{cam_id}")
     def read_orientation(cam_id: str) -> dict[str, Any]:
         return _orientation_state(_cam(cam_id))
@@ -532,6 +563,10 @@ def create_app(application: Application) -> FastAPI:
                    f"{mla.params.pitch_px:.1f} px"
                    if alignment() != had else "")
             )
+        if changed:
+            # The recorder was told this head's orientation when the camera
+            # opened. Tell it again, or the next recording journals the old one.
+            cam.refresh_recorder_geometry()
         if changed:
             # Orientation is how the camera is BOLTED DOWN. It has to outlive
             # the process, and it was the one setting the snapshot never marked
@@ -931,10 +966,12 @@ def create_app(application: Application) -> FastAPI:
         """
         if body.kind == "burst":
             return _rec(application.recording.arm_burst, body.format, body.fps,
-                        body.duration_s, body.frames)
+                        body.duration_s, body.frames,
+                        allow_unverified_alignment=body.allow_unverified_alignment)
         return _rec(application.recording.arm_continuous, body.format,
                     body.fps, body.duration_s, body.internal_ok,
-                    body.max_drop_fraction, body.slots)
+                    body.max_drop_fraction, body.slots,
+                    allow_unverified_alignment=body.allow_unverified_alignment)
 
     @api.post("/api/recording/start")
     def recording_start(body: RecordingKind) -> dict[str, Any]:
@@ -1059,6 +1096,7 @@ def create_app(application: Application) -> FastAPI:
             try:
                 out[cam_id] = application.camera(cam_id).save_frame(frame, "raw")
             except Exception as exc:
+                log.exception("%s: raw save failed", cam_id)
                 out[cam_id] = {"error": f"{type(exc).__name__}: {exc}"}
         return out
 

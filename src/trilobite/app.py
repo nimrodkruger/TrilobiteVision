@@ -185,9 +185,134 @@ class CameraRuntime:
         # apply_state. Surfaced in status() so it is visible rather than only
         # logged once at startup.
         self.sensor_changed: list[str] = []
+        # Reasons the MLA alignment cannot be trusted, cleared only by an
+        # explicit operator confirmation (`confirm_alignment`). Unlike
+        # `sensor_changed` -- which is a note about what happened at start-up --
+        # this one GATES recording, and it survives a restart: it is saved in
+        # the state file, because the alignment is exactly as unverified after
+        # the restart as before it.
+        self.alignment_unverified: list[str] = []
+        self.alignment_flagged_t: float | None = None
+        self.alignment_confirmed_t: float | None = None
+        self.alignment_confirmed_note: str | None = None
+        self._flag_params: dict[str, Any] | None = None
         # start and stop are mutually exclusive. Two threads interleaving them
         # is how a second worker gets launched against a live source.
         self._lifecycle_lock = threading.RLock()
+
+    # -- what the recorder is told about this head ----------------------
+
+    def recorder_geometry(self) -> dict[str, Any]:
+        """The frame this backend will actually hand the recorder, and the
+        orientation CURRENTLY configured.
+
+        The one place that knows both, so the registration at camera open, the
+        re-registration after the saved state is restored, and the one after
+        the operator turns the camera all say the same thing.
+
+        The geometry recorded must be **the frame this backend's `read_raw`
+        will actually deliver**: the sensor frame for picamera2 (it does not
+        orient; see cameras/base.RawRead) and the post-rotation frame for the
+        offline backends (they go through `capture_full`, which does).
+        `oriented` says which, and the two have to be set together.
+        """
+        info = self.source.describe()
+        w, h = info.full_resolution
+        oriented = bool(self.source.records_oriented)
+        if not oriented and self.source.quarter_turns % 2:
+            # This backend hands the recorder UNORIENTED pixels, so the plan's
+            # geometry must be the sensor's own frame. `full_resolution`
+            # reports the POST-rotation size, so a quarter turn has to be
+            # undone here or every chunk header would disagree with every
+            # frame written into it. A backend that DOES orient is registered
+            # at the post-rotation size as it stands, and the journal records
+            # the transform as already applied.
+            w, h = h, w
+        return {"orientation": dict(self.source.orientation),
+                "width": int(w), "height": int(h), "oriented": oriented}
+
+    def refresh_recorder_geometry(self) -> bool:
+        """Tell the recorder this head's orientation as it is NOW.
+
+        `register` runs when the camera opens, which is before the saved state
+        is restored and long before an operator may turn the camera. Left
+        alone, every recording carried the open-time orientation: the journals
+        of 22 October said 0 degrees on a rig the configuration and every still
+        said was at 90.
+        """
+        if self.recorder is None or not self.source.is_open:
+            return False
+        return bool(self.recorder.update_geometry(
+            self.cam_id, **self.recorder_geometry()))
+
+    # -- the optics: snapshot and trust ----------------------------------
+
+    def alignment_record(self) -> dict[str, Any]:
+        """Whether the MLA alignment may be relied on, and why not."""
+        mla = self.mla_stage()
+        edited = None
+        if self.alignment_unverified and self._flag_params is not None and mla is not None:
+            now = mla.params.model_dump()
+            edited = any(now.get(k) != self._flag_params.get(k)
+                         for k in ("pitch_px", "rotation_deg", "offset_x", "offset_y"))
+        return {
+            "needs_realignment": bool(self.alignment_unverified),
+            "reasons": list(self.alignment_unverified),
+            "flagged_t": self.alignment_flagged_t,
+            # A grid that has been touched since the flag is a PARTIAL
+            # re-alignment. It is recorded as such and is still not verified.
+            "grid_edited_since_flag": edited,
+            "confirmed_t": self.alignment_confirmed_t,
+            "confirmed_note": self.alignment_confirmed_note,
+            "sensor_changed": list(self.sensor_changed),
+        }
+
+    def flag_alignment(self, reasons: list[str]) -> None:
+        mla = self.mla_stage()
+        self.alignment_unverified = list(reasons)
+        self.alignment_flagged_t = time.time()
+        self.alignment_confirmed_t = None
+        self.alignment_confirmed_note = None
+        self._flag_params = mla.params.model_dump() if mla is not None else None
+
+    def confirm_alignment(self, note: str | None = None) -> dict[str, Any]:
+        """The operator's statement that the grid has been checked against the
+        imagery. Deliberately explicit: nothing the software can do on its own
+        verifies an alignment, and editing the grid is not verification."""
+        self.alignment_unverified = []
+        self.alignment_confirmed_t = time.time()
+        self.alignment_confirmed_note = (note or "").strip() or None
+        self._flag_params = None
+        return self.alignment_record()
+
+    def geometry_snapshot(self) -> dict[str, Any]:
+        """Everything about this head's optics that a recording is read against.
+
+        Safe from the web thread: it reads configuration and stage parameters
+        and touches no camera. Orientation is the CONFIGURED one, read live.
+        """
+        mla = self.mla_stage()
+        out: dict[str, Any] = {
+            "cam_id": self.cam_id,
+            "orientation": dict(self.source.orientation),
+            "pixels_oriented": bool(self.source.records_oriented),
+            "mla": None,
+            "alignment": self.alignment_record(),
+            "controls_requested": self.source.requested_controls(),
+            "fps_configured": float(self.cfg.fps),
+        }
+        if mla is not None:
+            # The full parameter set -- pitch, rotation, offsets, crop scale and
+            # the reference frame and orientation they were aligned under.
+            out["mla"] = {"stage": getattr(mla, "name", None),
+                          **mla.params.model_dump()}
+        try:
+            info = self.source.describe()
+            out["sensor"] = {"model": str(info.model),
+                             "full_resolution": list(info.full_resolution)}
+        except Exception:                                  # noqa: BLE001
+            pass
+        return out
 
     # -- lifecycle ------------------------------------------------------
 
@@ -234,26 +359,12 @@ class CameraRuntime:
         # not reach into a camera to find out. Sensor modes do not change while
         # the device is open.
         if self.recorder is not None:
-            info = self.source.describe()
-            w, h = info.full_resolution
-            oriented = bool(self.source.records_oriented)
-            if not oriented and self.source.quarter_turns % 2:
-                # This backend hands the recorder UNORIENTED pixels, so the
-                # plan's geometry must be the sensor's own frame.
-                # `full_resolution` reports the POST-rotation size, so a
-                # quarter turn has to be undone here or every chunk header
-                # would disagree with every frame written into it.
-                #
-                # A backend that DOES orient -- the offline ones, which go
-                # through `capture_full` -- is registered at the post-rotation
-                # size as it stands, and the journal then records the transform
-                # as already applied so the reader does not apply it twice.
-                w, h = h, w
+            geo = self.recorder_geometry()
             caps = self.source.raw_capabilities()
             self.recorder.register(
                 self.cam_id, caps,
-                width=int(w), height=int(h), fps=float(self.cfg.fps),
-                orientation=self.source.orientation, oriented=oriented,
+                width=geo["width"], height=geo["height"], fps=float(self.cfg.fps),
+                orientation=geo["orientation"], oriented=geo["oriented"],
                 # What the samples MEAN, not just how many there are. Two
                 # heads of the same size can differ in depth and alignment,
                 # and one recording plan carries one of each.
@@ -496,6 +607,10 @@ class CameraRuntime:
             tag=tag,
             label=self.label,
             controls=self.source.requested_controls(),
+            # Whether the grid in this sidecar can be relied on. A still taken
+            # while the alignment is flagged is recorded, not refused -- the
+            # operator needs stills to RE-align -- but it says so.
+            alignment=self.alignment_record(),
         )
 
     def capture_still(self, raw: bool = True, tag: str = "still") -> dict[str, Any]:
@@ -650,6 +765,7 @@ class CameraRuntime:
             # know their alignment did not carry over at the moment they are
             # wondering why the grid is wrong.
             "sensor_changed": list(self.sensor_changed),
+            "alignment": self.alignment_record(),
             # The command queue. `max_depth` and `max_age_s` are the two a
             # bench run reads: if neither ever approached its bound, the
             # capacity is not what is limiting anything.
@@ -712,6 +828,10 @@ class CameraRuntime:
             # pipeline block is the part that matters -- the alignment is in
             # sensor pixels and is not transferable.
             "sensor_identity": self.sensor_identity(),
+            # Saved so the gate survives a restart: the alignment is exactly as
+            # unverified afterwards as before.
+            "alignment_unverified": list(self.alignment_unverified),
+            "alignment_flagged_t": self.alignment_flagged_t,
         }
 
     def sensor_identity(self) -> dict[str, Any]:
@@ -776,6 +896,12 @@ class CameraRuntime:
                                             self.sensor_identity())
         if differences:
             self.sensor_changed = list(differences)
+            self.alignment_flagged_t = time.time()
+            self.alignment_unverified = [
+                "the sensor changed since this alignment was saved ("
+                + "; ".join(differences) + "), so the saved MLA alignment was "
+                "not restored and the grid is unverified"]
+            self.alignment_confirmed_t = None
             notes.append(
                 f"{self.cam_id}: the saved state was written for a different "
                 f"sensor ({'; '.join(differences)}). Orientation HAS been "
@@ -786,6 +912,15 @@ class CameraRuntime:
                 f"file.")
             state = {k: v for k, v in state.items()
                      if k not in self.SENSOR_SPECIFIC_STATE}
+
+        # A gate saved by an earlier run stands until the operator confirms. It
+        # is restored whether or not THIS start found a sensor change: the
+        # change was found the first time, and the alignment has not been
+        # verified since.
+        saved_flag = state.get("alignment_unverified") or []
+        if saved_flag and not self.alignment_unverified:
+            self.alignment_unverified = [str(r) for r in saved_flag]
+            self.alignment_flagged_t = state.get("alignment_flagged_t")
 
         # Orientation before the pipeline, for reading rather than for
         # correctness: what actually matters is that both are in place before
@@ -851,6 +986,12 @@ class Application:
         # the runtimes: every camera access belongs to that head's owner
         # thread, and the manager is called from the web thread.
         self.recording.rate_setter = self._request_frame_rate
+        # What a recording needs to say about the optics, supplied here for the
+        # same reason: the manager runs on the web thread and must not reach
+        # into a camera. These read configuration and stage parameters only.
+        self.recording.snapshot_provider = self._geometry_snapshot
+        self.recording.orientation_provider = self._recorder_geometry
+        self.recording.alignment_gate = self.alignment_blockers
         self.started_at = time.time()
         # Declared before a session, frozen once one starts. Persisted with
         # everything else so the board and acceptance settings survive a
@@ -878,6 +1019,26 @@ class Application:
             "cameras": {cid: cam.state_snapshot() for cid, cam in self.cameras.items()},
             "calibration": self.calibration.model_dump(),
         }
+
+    # -- what recordings say about the optics -----------------------------
+
+    def _geometry_snapshot(self, cam_id: str) -> dict[str, Any]:
+        return self.cameras[cam_id].geometry_snapshot()
+
+    def _recorder_geometry(self, cam_id: str) -> dict[str, Any] | None:
+        cam = self.cameras.get(cam_id)
+        if cam is None or not cam.source.is_open:
+            return None
+        return cam.recorder_geometry()
+
+    def alignment_blockers(self, heads: tuple[str, ...]) -> list[str]:
+        """Reasons a calibration recording must not be made on these heads."""
+        out: list[str] = []
+        for cam_id in heads:
+            cam = self.cameras.get(cam_id)
+            if cam is not None and cam.alignment_unverified:
+                out.append(f"{cam_id}: " + "; ".join(cam.alignment_unverified))
+        return out
 
     # -- calibration ------------------------------------------------------
 
@@ -1086,6 +1247,11 @@ class Application:
             if mla is not None and cam.source.is_open:
                 w, h = cam.source.describe().full_resolution
                 mla.bind_sensor(int(w), int(h), Orientation.of(cam.cfg))
+        # The orientation each camera registered with the recorder was read when
+        # it OPENED, before the saved state was restored. Say it again now that
+        # it is final, or every journal carries the open-time value.
+        for cam in self.cameras.values():
+            cam.refresh_recorder_geometry()
         if self.state:
             self.state.start_autosave()
 
@@ -1097,6 +1263,16 @@ class Application:
 
         self.writer.write_session_manifest(
             {
+                # This file is the configuration at START-UP and nothing else.
+                # In the 22 October pilot it said MLA disabled, 30 fps, 8 ms and
+                # gain 1.0 for recordings that ran at 20 fps, 16 ms and gain
+                # ~4.95. Per-recording and per-still settings are in each
+                # recording.json and each sidecar; this is not a source for any
+                # of them.
+                "snapshot": "initial state at start-up",
+                "valid_for_recording_settings": False,
+                "see_instead": ("recording.json (per recording) and the .json "
+                                "sidecar beside each still"),
                 "started": self.started_at,
                 "restore_notes": self.restore_notes,
                 "config": self.cfg.model_dump(),

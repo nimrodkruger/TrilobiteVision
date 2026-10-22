@@ -1,307 +1,226 @@
-# Sub-aperture calibration strategy
+# Offline calibration strategy for the focused plenoptic rig
 
-**Rig:** focused plenoptic (2.0), MLA behind a main objective, ~100 px pitch on
-a 1456 × 1088 IMX296 → ~14 × 10 ≈ 140 micro-images, minimal overlap, mono, two
-cameras. **Goal:** pixel-to-pixel registration across views, valid at *any*
-object distance. Geometry only.
+Reviewed 2026-10-20. Status: recommended design, not a measured calibration.
 
-Equations are plain text so they render without a LaTeX extension.
+## 1. Recommendation
 
----
+Use **target-based bundle adjustment on raw micro-image coordinates**, with a shared focused-plenoptic model, staged optimisation and held-out recordings to select model complexity. Generate the dense per-pixel ray table from that compact fitted model afterwards.
 
-## 0. Correction to the previous draft
+This preserves the earlier strategy's useful shared-geometry approach, but replaces its unsupported accuracy promises, preference for nearly fronto-parallel targets and assumptions about identifying partial checkerboards. The user reports successful video and image streaming from all sensors. Existing documents describe two mono IMX296 sensors, 1456 x 1088 pixels, approximately 100 px lenslet pitch and no usable defocus blur. Treat dimensions as nominal; measure overlap and usable field rather than assuming them.
 
-The earlier version said λ = a/b depends on object depth. **That was wrong.**
+Here a **micro-image** is the raw patch under one lenslet. A decoded sub-aperture image is a different construction. Fit raw observations before relying on calibrated image synthesis.
 
-`a` is the object-side conjugate of the *microlens*, fixed by `1/a + 1/b =
-1/f_μ` with `b` the mechanical MLA-to-sensor spacing. Both are properties of
-the camera, not of the scene. **λ is a camera constant.**
+This strategy supersedes conflicting recommendations in [calibration-spec.md](calibration-spec.md), especially its distortion placement, absolute principal-plane identifiability claim, partial-board detection recipe and acquisition/validation sections. That file remains a historical proposed implementation, not a validated optical model. This update does not implement the fitter.
 
-What depends on object depth is where the main objective forms its intermediate
-image relative to the microlenses' object plane Π. That offset is what changes
-the *disparity* of a scene point between neighbouring micro-images — Raytrix
-call it virtual depth `v`. Depth is a measurement the camera makes, not a
-parameter of the calibration.
+## 2. Six values per pixel: the output contract
 
-The consequence matters: the pixel→ray map below is depth-independent as it
-stands, and there is no per-depth recalibration to do.
+Rig-specific scope: left and right point in different directions and require
+separate intrinsics plus a full relative rigid transform. Calibrate only the
+retained per-lenslet ROI boxes derived from each recording's JSON variables,
+including its own crop scale, lattice and orientation. No fixed crop value or
+fallback is permitted; missing required metadata is an input error. Preserve
+recording-specific domains; outside pixels remain invalid in the ray export.
+Temporary pilot-only exception: architecture section 13 documents how to use
+intact current frames and explicitly traced still-sidecar/manual metadata
+substitutions for development while acquisition bugs are fixed. These results
+remain provisional and cannot become accepted calibration by visual approval.
+The architecture's rig-specific requirements define crop semantics and how to
+handle insufficient shared target visibility. Its supervised visual checkpoints
+require inspection of ROIs, cleaning, patches/feature IDs, fits and validation
+before accepting their downstream results.
 
----
+For each usable native sensor pixel, export:
 
-## 1. Does λ give you angular receptive fields? Partly.
-
-Your question is the right one. Taken alone, λ is not enough — but not for the
-reason of depth.
-
-A pixel `p` under lenslet (i, j) determines **two points**:
-
-```
-    on the MLA plane          :  c[i,j]          (the lenslet centre)
-    on the microlens object   :  m  =  c[i,j] − λ · ( p − c[i,j] )
-    plane Π, at distance a
+```text
+ray[u,v] = (ox, oy, oz, dx, dy, dz)
+X(t) = o + t*d,     ||d|| = 1
 ```
 
-Two points define a **ray**, not a point. So `{lattice, λ}` already gives every
-pixel a ray in the space between the main objective and the MLA — position and
-direction, no depth assumption anywhere. That is the angular receptive field,
-expressed inside the camera.
+Origins are in millimetres, directions point into the scene, and axes and pixel-centre conventions are explicit. These are six stored values, not six independent parameters. A 3D oriented line has four degrees of freedom: direction normalisation removes one redundancy and origin displacement along the line removes another. Three Euler angles would introduce meaningless roll about the ray; azimuth/elevation can be derived from the unit direction.
 
-The reason λ is not sufficient is the *other* end: to express that ray **in the
-real world** you must refract it through the main objective. That needs the
-objective's effective focal length, principal-plane (or exit-pupil) position,
-and distortion. Those are 4–8 more parameters, all global.
+Use the point nearest the rig origin as a canonical ray origin: `o = q - d*(d dot q)`, where `q` is any point on the line. This avoids reference-plane intersection singularities at wide angles. Canonicalise again after transforming to the rig frame.
 
-```
-    pixel ──► (m, c[i,j]) ──► ray in MLA space ──► main objective ──► ray in object space
-              λ + lattice                          F, pupil, distortion
-```
+Include validity, lenslet ID, coverage/confidence, calibration version and acquisition settings. Aperture borders, dead pixels and unusably dark regions should be invalid. Distinguish model extrapolation from well-observed pixels. Six float32 values at 1456 x 1088 require approximately 36.3 MiB per sensor before masks.
 
-Everything in this chain is depth-independent. Calibrate once, use at any
-distance.
+One effective ray approximates a finite optical bundle; PSF, angular acceptance and radiometry are separate. Strong asymmetric blur can bias this approximation.
 
-### Should a(i,j) be a polynomial?
+**A fixed ray table does not imply a fixed pixel-to-pixel registration at all depths.** Parallax means view-to-view warping requires scene depth, a reference plane or an infinity approximation. Calibration remains fixed while correspondence changes.
 
-Yes, but low order — and for a different reason than depth.
+## 3. Literature and options
 
-`a` is fixed *per lenslet*, but not necessarily *equal across lenslets*:
+Published methods inform this recommendation; no published error figure guarantees this rig's accuracy.
 
-- **MLA tilt.** If the array is not exactly parallel to the sensor, `b` varies
-  linearly across it, so λ does too. Two parameters, not 140.
-- **Multi-focus arrays.** Raytrix deliberately interleave 3 lenslet types with
-  different `f_μ`. Labussière et al. fit one focal length *per type*, not per
-  lenslet. If your array is single-focus, this term is absent.
-- **Field curvature** of the main objective — enters as a slowly varying term
-  in where Π effectively sits.
+| Method | Contribution | Fit to this system |
+|---|---|---|
+| Dansereau et al., CVPR 2013 [1] | Lenslet-camera calibration and rectification in ray space | Useful foundation; demonstrated Lytro configuration is not a drop-in focused-2.0 model. |
+| Strobl & Lingenauber, CVIU 2016 [2] | Separates brightness-related and depth-related estimation | Adopt staged fitting; their derived brightness/depth image pipeline is not our primary measurement path. |
+| Zhang et al., 2016 [3] | Seven-parameter two-parallel-plane model tested on focused cameras | Compact alternative baseline; still needs appropriate distortion and lattice handling. |
+| Labussiere et al., CVPR 2020 / extended 2021 preprint [4] | Raw-image calibration using feature positions and defocus blur | Relevant if blur becomes measurable; unnecessary latent blur/focal-length parameters otherwise. |
+| Fleith et al., LiFCal, 2024 [5] | Focused-plenoptic bundle adjustment on micro-image points | Preferred modern starting reference for the geometric model. Adapt to known target geometry and offline fitting. |
+| Schops et al., CVPR 2020 [6] | Generic central/non-central spline camera models | Fallback for reproducible residuals compact optics cannot explain; requires denser coverage. |
+| Pattern-free Plenoptic 2.0 Camera Calibration, MMSP 2022 [7] | Intrinsics from rendered sub-aperture images | Optional cross-check; less attractive with limited overlap and an available metric target. |
 
-So the honest model is
+LiFCal uses a thin main lens and pinhole microlenses; its supplementary distortion construction acts on raw coordinates and micro-image centres. Use that consistent construction as a first candidate rather than an arbitrary scene-space warp. Known board points, static bursts and a shared rig transform are our proposed adaptation, not a claim that the released pipeline already supports this exact workflow. Its author page links paper and code. [5]
 
-```
-    λ[i,j]  =  λ0  +  α·i  +  β·j        (+ per-type offsets if multi-focus)
-```
+Target-free fitting adds unknown scene geometry and correspondence work. Here a known target supplies scale and identifiable features, and long exposures favour stationary holds. Minimal overlap still needs testing: neither a target nor many frames guarantees observable plenoptic baselines.
 
-Three parameters, physically motivated. Fit 140 free λ values only as a
-*diagnostic* (§5); if the spread is structured you have a tilt, and the linear
-model absorbs it. If the spread is noise, drop back to a single λ.
+## 4. Model hierarchy and identifiability
 
----
+Start with a regular MLA lattice, shared effective plenoptic geometry, objective principal point and shared distortion, board poses, and one rigid transform per additional sensor. Keep physical lenslet centres, observed micro-image centres and the objective principal point distinct. Initialise from flats, UI alignment, mechanical dimensions and nominal optics. Fit effective geometry before interpreting every coefficient as a physical spacing.
 
-## 2. What the literature does
+Compare nested candidates on the same held-out poses:
 
-Light-field calibration is a small field and the focused-plenoptic corner of it
-is smaller. The relevant threads:
+1. Shared geometry and low-order raw-coordinate distortion.
+2. More flexible smooth objective distortion, or a suitable angular wide-angle parameterisation, if field-edge residuals justify it.
+3. Physical MLA-to-sensor tilt/misalignment if supported by residuals.
+4. Regularised per-lenslet centre offsets only if validation improves.
+5. A coarse non-central ray correction field if systematic errors remain.
 
-**Ray-space intrinsics.** [Dansereau, Pizarro & Williams (CVPR 2013)][dpw] is
-the standard for lenslet cameras: a 5×5 homogeneous matrix `H` with 12 non-zero
-terms (10 free) mapping pixel index `[i,j,k,l,1]` directly to a ray
-`[s,t,u,v,1]`, plus a 5-parameter distortion applied in *ray direction* space.
-Explicitly depth-independent, for exactly the reason in §1. RMS ray-reprojection
-errors of 0.063–0.363 mm. This is the formulation your requirement points at —
-and Donald Dansereau is at USYD, which makes this the cheapest expertise you
-can access.
+Do not start with independent per-tile camera calibration or hundreds of free offsets. Small image patches can leave focal scale, pose and principal point poorly conditioned. Smooth distortion justifies sharing; it does not prove that two radial coefficients suffice for a wide-FOV objective. Select complexity from evidence, not optical component count.
 
-**Focused-plenoptic specifically.** [Johannsen et al. (2013)][joh] fit 15
-intrinsics globally (f, focus distance h, MLA-sensor distance b, lateral and
-*depth* distortion) plus 6 per target pose, with `b_L = h + v·b` linking virtual
-depth to metric depth, and a depth-distortion term for Petzval curvature. They
-report 0.36 mm relative accuracy but note absolute distance can be off by up to
-20 cm — the thin-lens model's limit.
+A generic correction should use lenslet indices and local pixel coordinates separately. Do not smooth across adjacent raw pixels on opposite sides of lenslet boundaries: the ray map is discontinuous there. Tie corresponding local coordinates across the array instead. Generic non-central calibration [6] motivates the fallback; this lenslet-aware structure is our adaptation.
 
-[Strobl & Lingenauber (CVIU 2016)][sl] make the case for a **stepwise** fit:
-lateral parameters (f, k1, k2, distortion centre, poses) from total-focus
-brightness images first, then the inner lengths b and h from virtual-depth
-images. Their argument is the one that matters for you: fitting everything at
-once lets noisy depth data corrupt the well-conditioned lateral parameters.
-Notably, they take the MLA grid as **estimated separately and held fixed**.
+### Ray consistency
 
-[Labussière et al. (CVPR 2020)][lab] is the closest to a modern recipe for
-multi-focus: (16 + I) intrinsics — main lens F and 5 distortion terms,
-principal point, sensor distance, 6-DOF MLA misalignment, and one focal length
-per lenslet *type*. Their contribution is the Blur-Aware Plenoptic feature
-(centre + blur radius ρ): defocus blur is what makes per-type microlens focal
-lengths observable at all, "impossible to retrieve" from a pinhole model.
+Each fixed sensor pixel must map to one fixed object-space line. Test by unprojecting a pixel, sampling multiple points along that ray at different ranges, then projecting back to the same pixel.
 
-**Against sub-aperture calibration.** [Bok, Jeon & Kweon (TPAMI 2017)][bok]
-argue it directly: sub-aperture images "must be generated *after* geometric
-calibration of raw images", which is circular; and micro-lens images are "too
-small (10 × 10 pixels for Lytro)" for reliable corner detection. They use
-**line** features on the raw image instead, since black/white borders survive in
-a tiny micro-image where corners do not.
+The old specification's scene warp `X_d = X*g(X/Z,Y/Z)` followed by projection from displaced virtual centres does not generally preserve straight object-space rays. Replace it with consistent raw-coordinate distortion/inversion or a ray-space model. This is a mathematical concern, not a measured error claim about the rig.
 
-**That objection is much weaker for you.** At 100 px micro-images you have 100×
-the area Lytro has. Corner detection in a 100 px tile is ordinary. Their
-circularity objection still applies to *decoded* sub-aperture images, but not to
-what you are doing — cropping raw micro-images at a known lattice is not
-decoding.
+### Gauges and conditioning
 
-**Pattern-free / neighbour disparity.** [Pattern-free Plenoptic 2.0
-Calibration (MMSP 2022)][pf] recovers MLA-sensor and main-lens-MLA distances
-from disparity between neighbouring micro-images with no target at all,
-σ ≈ 0.03–0.1 mm. Good as an independent cross-check on λ, not as the primary
-method.
+- Fix the rig frame; measured board scale fixes metric units. Locating a physical housing or principal plane requires an additional datum.
+- In the old undistorted model `p = c + f*(X_xy-kappa*c)/(Z-D)`, adding an equal axial shift to every board translation and `D` changes no image. Multiple unknown board distances alone cannot locate `D` relative to a physical lens plane. Fix a coordinate convention or add an independently measured datum; do not rely on distortion to break this ambiguity.
+- Remove constant and affine modes from optional lenslet offsets: `sum(delta_c)=sum(i*delta_c)=sum(j*delta_c)=0`, otherwise they duplicate the lattice origin/basis.
+- Inspect Jacobian singular values and parameter correlations after gauge fixing. Repeat from plausible initialisations. Repeated frames at one pose do not remove degeneracies.
+- Report ray/prediction uncertainty, not just optical coefficients. Datasheet agreement is a plausibility check, not validation.
 
----
+The earlier lambda discussion also mixed mechanical and optical quantities: `b` is mechanical separation; `a` is a conjugate distance determined by `b` and microlens focal length under a thin-lens approximation. Objective focus changes the overall mapping, but need not change microlens `a/b` itself.
 
-## 3. White image, or relative geometry from neighbours?
+## 5. Acquisition: a few recordings, many stationary poses
 
-You suspected the white image is less accurate. **Correct, and the literature
-uses it accordingly — as pre-calibration, not as the answer.**
+Record repeated **move, settle, hold** intervals. Reject motion and settling offline. Support or clamp the board; long exposures can blur even slow hand movement. Use bright, diffuse, stable illumination without saturation or flicker.
 
-- Dansereau uses white images to find lenslet centres and correct vignetting,
-  taking "the brightest spot in each white lenselet image" as the centre.
-- Labussière compute micro-image centres by intensity centroid, then *optimise*
-  the grid parameters afterwards.
-- Strobl estimates the grid separately and holds it fixed — the opposite
-  choice, and the one that gives up accuracy for separability.
+The following is a pilot plan, not a sufficiency guarantee:
 
-The centroid of a defocused disc is limited by the disc edge profile and by
-vignetting asymmetry; target corners use the full image content and are
-intrinsically better conditioned. So:
+| Recording | Starting plan | Purpose |
+|---|---|---|
+| Capped darks | 50-100 frames at each intended exposure/gain after thermal settling | Bias, temporal row noise, hot pixels and drift |
+| Uniform illuminated field | 50-100 frames before and after target work | Masks, lattice initialisation, flat field and stability |
+| Target | Roughly 25-40 distinct static holds within a few recordings; initially 10-30 clean frames per hold | Geometry and coverage |
+| Validation | Reserve complete poses and preferably a separate recording | Generalisation and preprocessing checks |
 
-**Use the white image for what it is uniquely good at** — deciding which pixels
-belong to which lenslet, measuring the true usable disc radius (hence your real
-overlap), and giving a lattice initialisation good to ~0.1 px with no target.
+Vary pitch/yaw in both directions, include some roll and field translation, and span at least three well-separated useful ranges. Include moderate tilts, approximately 15-40 degrees where image quality permits, and some near-normal poses. These are starting values; conditioning and coverage determine when enough data exists. The earlier claim that tilt scarcely matters is unjustified when focal scale, board poses and distortion are jointly estimated.
 
-**Then let the target data refine the centres inside the global fit.** Your
-neighbour-relative idea is exactly right and is what the pattern-free work
-exploits: a corner seen in two adjacent micro-images constrains the *difference*
-of their centres far better than either centroid constrains its own, because
-the shared scene content cancels. Include those constraints; do not replace the
-white image with them, because they cannot tell you which pixels belong to
-which lenslet in the first place.
+Cover every lenslet **and usable local coordinates within each lenslet** across the session. One corner per tile is insufficient. Every tile need not see the board in every frame. Keep a connected observation graph linking poses, lenslets and sensors. Shared features between neighbours are especially useful for baseline constraints; measure overlap at multiple depths.
 
----
+Lock focus, aperture, mounting, resolution, crop and gain. Preserve native uncompressed/lossless frames rather than preview video, with actual exposure, timestamps, sequence IDs, dropped-frame records and temperature if available. Warm up until measured stability, rather than assuming a fixed 20 minutes suffices.
 
-## 4. The recipe, in one acquisition
+For free-running sensors, associate by stationary hold and timestamps, not equal frame indices. A common static board pose is valid without precise synchronisation only while board and rig truly stay still. Motion needs synchronisation or a temporal model.
 
-**Detection with OpenCV, fitting without it.** `findChessboardCornersSB` +
-`cornerSubPix` on each cropped 100 px micro-image is the right tool and will
-give ~0.05 px corners. **Do not run `calibrateCamera` per tile.** A 100 px tile
-subtends a tiny field angle; focal length, principal point and distortion are
-near-degenerate from it, and 140 independent ill-conditioned fits will not
-average into a good global answer — they will average into a confident wrong
-one. OpenCV supplies correspondences; the model in §1 supplies the constraints.
+## 6. Target and partial-board identity
 
-**One capture session:**
+Required implementation detail (2026-10-22): provide an explicit user board-setup
+stage for inner-corner counts, measured pitch/units, orientation and target ID,
+with an annotated diagram and confirmation. Retain useful partial patches via
+local feature detection and anchored global grid indexing; do not require a
+complete board or independent pose solution per tile. Unanchored repeated-grid
+patches remain ambiguous rather than receiving guessed IDs. The architecture's
+section 12 specifies this process and blur-aware quality assessment without
+requiring PSF estimation.
 
-| # | what | count | for |
-|---|---|---|---|
-| 1 | dark frames, capped | 50 | offset and fixed-pattern noise |
-| 2 | flat field | 50 | lattice, vignetting, disc radius, overlap |
-| 3 | checkerboard poses | 15–20 × 10 frames | everything else |
-| 4 | flat field again | 50 | **invariance check** |
+Use a rigid matte target with measured scale and verified flatness. Curvature can masquerade as distortion. Test square sizes using actual near/far/tilted images; 15-25 pixels per square is a reasonable first experiment for 100-pixel micro-images, not a universal requirement.
 
-Board: squares at 20–25 px on the sensor → 4×4 to 5×5 corners per tile, i.e.
-~40 observations per lenslet per pose. Poses must cover every lenslet including
-the corners across the set; tilt matters less than in classical calibration
-(no focal length to disentangle from distance), so stay near fronto-parallel
-where corners localise best. Include ≥3 distinct depths — not to recalibrate λ,
-but to *verify* depth-independence and to constrain the main objective.
+A cropped unlabelled checkerboard has unknown board offset and possible orientation ambiguities. Low reprojection error does not prove correct IDs. Prefer a board with distributed identifiable markers or ChArUco, **provided markers resolve in the small tiles**. Pilot the darkest/smallest patches first. If markers consume too much resolution, use larger ID anchors and propagate through connected overlap/temporal tracks from verified anchors; reject ambiguous components. A conventional reference image can help label corners without serving as metric ground truth.
 
-Step 4 is the cheapest insurance in the procedure: refit the lattice from the
-closing flat field and compare to the opening one. Movement beyond a fraction
-of a pixel means the rig shifted mid-session and the poses are mutually
-inconsistent. Discard and repeat.
+OpenCV SB already returns subpixel locations. Its larger-board and marker metadata support targets extending beyond the field, not arbitrary occlusion or global identity for every unmarked patch. Additional `cornerSubPix` is an experiment, not guaranteed improvement. [8]
 
-Lock and tape focus and aperture; any change to the objective moves Π and
-invalidates λ. `AeEnable: false` (the default in `config/pi.yaml`). Warm up 20
-minutes — thermal drift of the MLA-sensor spacing moves `b`, and λ is the
-ratio. Both cameras must see the same board placement, with the inter-camera
-transform estimated inside the same bundle rather than composed from two
-independent solutions.
+Current `src/trilobite/calibration/detect.py` requests a complete configured checkerboard per tile; it does not implement the required partial-patch identity pipeline. Its success count is not a final coverage metric.
 
-**Then one joint fit:**
+## 7. Row noise and offline extraction
 
-```
-    minimise over  { λ0, α, β,  c0, U,  Δc[i,j],  F, pupil, k1, k2,  poses }
+Measure the noise first. An initial additive hypothesis is:
 
-        Σ  ρ( ‖ predicted corner − detected corner ‖² )   +   μ·‖Δc‖²
+```text
+I_t(x,y) = signal_t(x,y) + dark(x,y) + row_t(y) + residual_t(x,y)
 ```
 
-with a robust loss ρ (Huber — a few misdetections are certain, and squared loss
-gives a 10 px outlier 100× the weight of a good 1 px point) and a ridge term on
-the per-lenslet centre offsets. Parameter count ≈ 3 + 6 + 280 + 8 + 6P ≈ 400.
-Sparse Levenberg–Marquardt; `scipy.optimize.least_squares(jac_sparsity=…)` is
-adequate at this scale.
+Test illumination dependence; multiplicative bands need different treatment.
 
-**Gauge fixing** — `Δc[i,j]` is exactly degenerate with `(c0, U)` unless
-constrained:
+1. Use darks to distinguish fixed offsets, per-frame rows, temporal correlation, hot pixels and exposure/temperature dependence. Flats help separate signal-dependent effects.
+2. Subtract a matched dark estimate. Estimate dynamic rows from genuine reference pixels if available or verified stable masked areas. Lenslet gaps are not automatically dark references; test stray light and scene leakage.
+3. On stationary bursts, temporal differences against a robust reference can isolate row fluctuations because the static scene cancels. Absolute bias still needs a separate reference; flicker, drift and motion can confound this approach.
+4. Robustly combine only stationary frames, retaining variance/outlier masks. Independent noise falls approximately with square root of frame count; fixed/correlated bands do not. Stop extending bursts when localisation precision plateaus.
+5. Detect on a documented contrast-mapped copy if needed, preserving native linear data for feature fitting and uncertainty. Reject saturated/dark/aperture-edge features and minimise resampling.
 
+Do not blindly subtract image row means: the board contributes real row structure, so this can move corners. Smoothing and frequency notches can also bias localisation. Compare dark-only correction, temporal stacking and proposed row filtering on identical holds, measuring corner displacement as well as variance. Local intensity fits with regularised row-offset nuisance parameters are an optional diagnostic, not an established solution for this rig.
+
+Estimate covariance from independent burst subsets, including directional uncertainty and common row effects. Avoid treating correlated frames as independent geometric evidence. Reserve another recording to validate preprocessing choices.
+
+## 8. Optimisation
+
+Individual frames are the base observations. Each video has its own length;
+stacking and temporal diagnostics are optional and strictly confined to that
+recording. Never connect trajectories across separate recordings. Sufficiently
+localisable individual frames may contribute independently without a static
+hold or smoothing model.
+
+1. Index recordings, segment holds and attach settings, board IDs and processing provenance.
+2. Initialise masks/lattice from flats and alignment. Flat centroids are uncertain observed image centres, not exact physical lenslet centres.
+3. Extract globally identified sensor-coordinate corners. Retain repeat detections for noise assessment or combine into one covariance-weighted observation per hold.
+4. Initialise poses/shared optics using broad multi-lenslet observations and nominal geometry. Tiny-patch PnP differences are not a reliable standalone baseline estimate.
+5. Fit compact geometry with fixed/strongly constrained lattice; release distortion then supported misalignment/offset terms. Finish with joint refinement of accepted intrinsics, board poses and rig transforms.
+6. Compare candidates on fixed validation splits and export only after ray-consistency checks pass.
+
+For known board point `B_n` and observation `z[h,c,l,n]`:
+
+```text
+minimise sum rho(||L^-1 * (project(theta_c,l,T_c*T_h*B_n)-z)||^2)
+         + supported geometry priors + smoothness penalties
 ```
-    Σ Δc[i,j] = 0            Σ i·Δc[i,j] = 0            Σ j·Δc[i,j] = 0
-```
 
-A constant offset is absorbable into `c0`, a linear trend into `U`. Without
-these the fit is not wrong, it is non-unique: two runs on the same data
-disagree and neither is identifiably right.
+`h` denotes hold, `c` sensor, `l` lenslet; `L*L^T` is observation covariance. Use sparse least squares and a robust loss. Resolve identity errors before fitting. Keep measured board geometry fixed unless independent evidence justifies shape corrections; do not deform it freely to hide optical error. Do not overweight long holds.
 
-**Follow Strobl's stepwise warning within the single session:** fit the lateral
-parameters first from in-focus data, then release the depth-coupled ones. One
-acquisition, staged optimisation.
+## 9. Validation and deliverables
 
----
+Split by whole pose/recording, never neighbouring frames of one hold. On held-out poses freeze calibration and estimate only board pose; where possible use one feature subset for that pose and score another. Independently measured distances/geometry are needed for absolute accuracy.
 
-## 5. Verification
+Report:
 
-1. **Cross-view consistency, on held-out poses.** For each corner seen by two
-   or more lenslets, map to object-space rays and take the spread of their
-   closest approach. This is the deliverable, so it is the metric. Target
-   < 0.2 px equivalent; Dansereau's 0.063 mm ray reprojection is the published
-   comparison.
-2. **Depth-independence.** Register a target at a depth *not* in the fit. Error
-   must not grow with distance from the calibration depth. If it does, the ray
-   model is not actually depth-independent and something is being absorbed
-   wrongly — most likely the objective's pupil position.
-3. **Residual map over (i, j).** Should look like noise. A radial pattern
-   points at uncorrected objective distortion, a linear ramp at a gauge
-   constraint fighting the data.
-4. **Free λ[i,j] once**, as a diagnostic (§1). Structured spread = MLA tilt,
-   absorbed by the 3-parameter model. Noise = single λ is sufficient, and you
-   can say so with evidence.
+- Native-pixel median, RMS and 95th-percentile residuals by lenslet, local position, field radius, depth, tilt and exposure.
+- Angular errors and point-to-ray distances at stated ranges. Pixel-equivalent conversion needs the local projection Jacobian, not a single wide-field scale.
+- Triangulation/known-distance error where overlap supports it. Wrong rays can intersect, so closest approach alone is insufficient.
+- Repeatability across recordings, burst subsets and initialisations, and correlations with sensor row, brightness and filter choice.
+- Coverage/extrapolation masks, uncertainty, conditioning, unit directions and forward/inverse consistency. Distortion must remain invertible over the valid domain without folds.
 
----
+Treat 0.2 px as a provisional engineering goal, to reconcile with observed repeatability and downstream requirements. Metric error can grow with range even for correct fixed rays; the previous demand that error never grow with depth was too strong.
 
-## 6. Order of work
+Before real fitting, verify synthetic known geometry with lenslet rotation, partial visibility and row noise. Rendering and fitting the identical model checks implementation only; perturbed optics or an independent renderer are needed to investigate model mismatch. Hardware validation remains essential.
 
-1. Flat field → lattice, disc radius, **actual overlap**. Everything downstream
-   is conditional on the periodicity residual being small.
-2. Set the UI grid parameters from the fit rather than by eye — same numbers.
-3. Corner detection per micro-image, validated against the `synthetic` backend
-   with a planted lattice, planted λ and planted Δc. Recovering known ground
-   truth is the only way to tell an estimator bug from a rig problem.
-4. Global bundle, lateral parameters first.
-5. Verification §5.1 and §5.2.
-6. Stereo pair.
+Deliver compact model, per-sensor and rig-frame ray tables/masks, identified observations/covariances, acquisition and preprocessing manifests, fixed validation split and report. Preserve raw recordings for refitting.
 
-## Open
+## 10. Next steps
 
-- **Single-focus or multi-focus MLA?** Decides whether per-type focal lengths
-  (Labussière) are needed.
-- **Is defocus blur usable?** If micro-images are ever defocused, the BAP
-  feature makes `f_μ` observable. With minimal overlap and in-focus operation it
-  may not be, in which case `f_μ` comes from the datasheet.
-- **Rotation source** — MLA-to-sensor or sensor-to-optics? Does not affect the
-  ray map, but decides `derotate_views` for display. See the note in
-  `processing/stages/plenoptic.py`.
+Implementation handoff: [offline-calibration-architecture.md](offline-calibration-architecture.md)
+defines modules, recording adapters, data contracts, restartable stages and
+acceptance tests for N recorded sessions. Smooth translation within an explicitly
+connected sequence is an optional temporal outlier diagnostic, disabled by
+default; it is not a substitute for row-noise correction or static exposures.
 
----
+1. Pilot dark/flat/static-board recordings at multiple ranges/tilts to establish noise, overlap and ID readability.
+2. Select target dimensions/identity scheme from the pilot and check baseline observability.
+3. Implement the offline extractor and compact fitter with explicit gauges and a pixel-to-ray contract.
+4. Validate shared distortion models before adding lenslet offsets or spline corrections.
+5. Export rays and update `calibration-spec.md` into an implementation contract once demonstrated on real data.
+
+Unresolved inputs are measured FOV/overlap, noise statistics, target readability and required angular/metric accuracy. They do not prevent choosing this workflow, but prevent specifying final model order, exposure, frame count or achieved accuracy now.
 
 ## References
 
-[dpw]: https://openaccess.thecvf.com/content_cvpr_2013/papers/Dansereau_Decoding_Calibration_and_2013_CVPR_paper.pdf
-[joh]: https://www.cg.informatik.uni-siegen.de/sites/www.grk1564.uni-siegen.de/files/inm2013/plenoptic.pdf
-[sl]: https://elib.dlr.de/103337/2/strobl16cviu.pdf
-[lab]: https://openaccess.thecvf.com/content_CVPR_2020/papers/Labussiere_Blur_Aware_Calibration_of_Multi-Focus_Plenoptic_Camera_CVPR_2020_paper.pdf
-[bok]: https://link.springer.com/content/pdf/10.1007/978-3-319-10599-4_4.pdf
-[pf]: https://dipot.ulb.ac.be/dspace/bitstream/2013/352469/3/MMSP2022_pattern_free_calibration_postprint.pdf
-
-- Dansereau, Pizarro, Williams — *Decoding, Calibration and Rectification for
-  Lenselet-Based Plenoptic Cameras*, CVPR 2013. [PDF][dpw]
-- Johannsen, Heinze, Goldluecke, Perwass — *On the Calibration of Focused
-  Plenoptic Cameras*, 2013. [PDF][joh]
-- Strobl, Lingenauber — *Stepwise Calibration of Focused Plenoptic Cameras*,
-  CVIU 2016. [PDF][sl]
-- Labussière, Teulière, Bernardin, Ait-Aider — *Blur Aware Calibration of
-  Multi-Focus Plenoptic Camera*, CVPR 2020. [PDF][lab]
-- Bok, Jeon, Kweon — *Geometric Calibration of Micro-Lens-Based Light Field
-  Cameras Using Line Features*, ECCV 2014 / TPAMI 2017. [PDF][bok]
-- *Pattern-free Plenoptic 2.0 Camera Calibration*, MMSP 2022. [PDF][pf]
+1. Dansereau, Pizarro & Williams, *Decoding, Calibration and Rectification for Lenselet-Based Plenoptic Cameras*, CVPR 2013. [Paper](https://openaccess.thecvf.com/content_cvpr_2013/papers/Dansereau_Decoding_Calibration_and_2013_CVPR_paper.pdf).
+2. Strobl & Lingenauber, *Stepwise Calibration of Focused Plenoptic Cameras*, CVIU 145, 2016. [Author repository](https://elib.dlr.de/103337/).
+3. Zhang et al., *Unconstrained Two-parallel-plane Model for Focused Plenoptic Cameras Calibration*, 2016. [Preprint](https://arxiv.org/abs/1608.04509).
+4. Labussiere et al., *Blur Aware Calibration of Multi-Focus Plenoptic Camera*, CVPR 2020; extended *Leveraging blur information for plenoptic camera calibration*, 2021. [Extended preprint](https://arxiv.org/abs/2111.05226).
+5. Fleith, Ahmed, Cremers & Zeller, *LiFCal: Online Light Field Camera Calibration via Bundle Adjustment*, 2024. [Paper/supplement](https://arxiv.org/html/2408.11682v1), [project/code](https://lifcal.github.io/).
+6. Schops, Larsson, Pollefeys & Sattler, *Why Having 10,000 Parameters in Your Camera Model is Better Than Twelve*, CVPR 2020. [Paper](https://arxiv.org/abs/1912.02908).
+7. *Pattern-free Plenoptic 2.0 Camera Calibration*, MMSP 2022. [Author postprint](https://dipot.ulb.ac.be/dspace/bitstream/2013/352469/3/MMSP2022_pattern_free_calibration_postprint.pdf).
+8. OpenCV, SB checkerboard detector documentation. [Official documentation](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html).

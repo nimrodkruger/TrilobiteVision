@@ -71,6 +71,7 @@ import numpy as np
 from .. import health
 from ..config import StorageConfig
 from ..storage.writer import SessionWriter
+from . import provenance
 from .buffer import FrameMeta, rss_bytes
 from .chunks import RECORDING_SCHEMA, ChunkWriter, Journal
 from .ladder import Plan
@@ -207,6 +208,9 @@ class HeadRecorder:
         self.last_seq: int | None = None
         self.bytes_written = 0
         self.write_error: BaseException | None = None
+        # Effective exposure / gain as the driver reported them, summarised for
+        # the journal. The per-frame values go in the chunk index.
+        self.controls = provenance.ControlTracker()
         # Rolling throughput, for the live display. Measured at the writer, so
         # it is the rate reaching the disk rather than the rate leaving the
         # sensor.
@@ -302,6 +306,7 @@ class HeadRecorder:
             if self.first_seq is None:
                 self.first_seq = meta.seq
             self.last_seq = meta.seq
+            self.controls.note(meta)
 
             index = self.ring.acquire()
             if index is None:
@@ -329,6 +334,12 @@ class HeadRecorder:
         except OSError as exc:
             self.write_error = self.write_error or exc
         summary = self.writer.summary()
+        # Leading and trailing drops. A gap interval is bounded by stored frames
+        # on both sides, so a run dropped before the first or after the last one
+        # is in no interval -- and the stop at the drop ceiling makes a trailing
+        # run the likely case. They are written down here, from the first and
+        # last sequence number this head was OFFERED.
+        recon = provenance.reconcile_head(summary, self.first_seq, self.last_seq)
         # The writer's own view is derived from the frames it got. These are
         # the capture side's counters, and the two must agree -- a mismatch
         # means a frame went missing between the ring and the file, which is
@@ -344,7 +355,14 @@ class HeadRecorder:
             write_error=(None if self.write_error is None
                          else f"{type(self.write_error).__name__}: {self.write_error}"),
             ring=self.ring.report(),
+            effective_controls=self.controls.report(),
+            **recon,
         )
+        # Accounted on BOTH measures: the capture-side counters, and the same
+        # arithmetic a reader does from the index. Either alone has been wrong.
+        summary["accounted_from_index"] = recon["unaccounted_from_index"] == 0
+        summary["accounted"] = bool(summary["accounted"]
+                                    and summary["accounted_from_index"])
         return summary
 
     # -- live figures ----------------------------------------------------
@@ -439,6 +457,10 @@ class ContinuousRecorder:
         self.max_drop_fraction = float(cfg.max_drop_fraction)
         self._space_checked_at = 0.0
         self._usable_at_start = 0
+        # What the rig knew about the optics, the orientation and the settings
+        # when the recording was armed, built by the RecordingManager. It is
+        # written into the journal verbatim: the recorder does not interpret it.
+        self.context: dict[str, Any] = {}
 
     # -- sizing ----------------------------------------------------------
 
@@ -505,7 +527,8 @@ class ContinuousRecorder:
 
     def arm(self, plan: Plan, slots: int | None = None,
             internal_ok: bool = False,
-            max_drop_fraction: float | None = None) -> dict[str, Any]:
+            max_drop_fraction: float | None = None,
+            context: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             if self.state in (RECORDING, STOPPING):
                 raise RuntimeError(f"cannot arm while {self.state!r}.")
@@ -522,9 +545,21 @@ class ContinuousRecorder:
         ceiling = (self.max_drop_fraction if max_drop_fraction is None
                    else float(max_drop_fraction))
         generation = self.writer.admit(need, internal_ok=internal_ok)
+        root: Path | None = None
         try:
             root = Path(self.writer.session_dir) / _dirname(plan)
             root.mkdir(parents=True, exist_ok=True)
+            # Before any head exists, so that whatever goes wrong next, the
+            # directory says what it was meant to be. The completion journal
+            # supersedes this; it does not delete it.
+            provenance.write_marker(root, provenance.INTENT_NAME, {
+                "schema": RECORDING_SCHEMA,
+                "state": "armed, not started",
+                "plan": plan.as_dict(),
+                "context": dict(context or {}),
+                "note": ("Written at arm time. A directory holding this file "
+                         "and no recording.json never completed."),
+            })
             heads: dict[str, HeadRecorder] = {}
             for cam_id in plan.heads:
                 head = HeadRecorder(
@@ -535,11 +570,20 @@ class ContinuousRecorder:
                 head.preview_suppress_at = ceiling / 2.0
                 head.ring.prefault()
                 heads[cam_id] = head
-        except BaseException:
+        except BaseException as exc:
+            # The case that left an empty left/ and right/ and no journal: the
+            # directory and the per-head folders exist by now, and the failure
+            # (a prefault that could not commit its memory, a head that could
+            # not be constructed) happened before there was anything to
+            # journal. Say so, where the next person to open it will look.
+            provenance.mark_aborted(
+                root, f"{type(exc).__name__}: {exc}", stage="arm",
+                detail={"plan": plan.as_dict()})
             self.writer.done()
             raise
 
         with self._lock:
+            self.context = dict(context or {})
             self.plan = plan
             self.heads = heads
             self.directory = root
@@ -677,6 +721,10 @@ class ContinuousRecorder:
                 self.state = STOPPING
                 self.stopped_at = time.monotonic()
                 self.stop_reason = reason
+            elif self.state == ARMED:
+                # Armed and never started: no frame was offered, but the
+                # directory exists and the journal must say why it is empty.
+                self.stop_reason = f"{reason} (before Start)"
             plan = self.plan
             heads = dict(self.heads)
             root = self.directory
@@ -698,6 +746,12 @@ class ContinuousRecorder:
         except OSError as exc:
             payload["journal_error"] = f"{type(exc).__name__}: {exc}"
             log.exception("could not write the recording journal")
+            provenance.mark_aborted(
+                root, f"journal not written: {exc}", stage="close",
+                detail={"stop_reason": self.stop_reason})
+        if root is not None:
+            # Sizes as the recorder leaves them, for whoever copies the folder.
+            provenance.write_integrity(root)
 
         self.writer.done()
         with self._lock:
@@ -712,6 +766,9 @@ class ContinuousRecorder:
         stored = sum(s.get("frames_stored", 0) for s in summaries.values())
         dropped = sum(s.get("frames_dropped", 0) for s in summaries.values())
         unaccounted = sum(s.get("unaccounted", 0) for s in summaries.values())
+        unaccounted_idx = sum(s.get("unaccounted_from_index", 0)
+                              for s in summaries.values())
+        edge_dropped = sum(s.get("dropped_at_edges", 0) for s in summaries.values())
         return {
             "schema": RECORDING_SCHEMA,
             "kind": "continuous",
@@ -730,19 +787,27 @@ class ContinuousRecorder:
                 if self.started_at and self.stopped_at else None),
             "arm": self.arm_report,
             "drop_ceiling": self.max_drop_fraction,
+            # Geometry, orientation, alignment state and settings, captured when
+            # the recording was ARMED (see RecordingManager.arm_context).
+            **self.context,
             "heads": summaries,
             "totals": {
                 "frames_exposed": exposed,
                 "frames_stored": stored,
                 "frames_dropped": dropped,
                 "frames_unaccounted": unaccounted,
+                # The same figure a reader gets from the files. Reported beside
+                # the capture-side one because the two have disagreed in a real
+                # recording, and a journal that shows only one cannot say so.
+                "frames_unaccounted_from_index": unaccounted_idx,
+                "frames_dropped_at_edges": edge_dropped,
                 "drop_fraction": (round(dropped / exposed, 4) if exposed else 0.0),
                 "bytes": sum(s.get("bytes", 0) for s in summaries.values()),
             },
             # The acceptance criterion, evaluated and written down rather than
             # left to be checked by hand: every exposed frame is either in the
             # output or counted in a named gap.
-            "every_frame_accounted": unaccounted == 0,
+            "every_frame_accounted": unaccounted == 0 and unaccounted_idx == 0,
             "synchronised": False,
             "synchronisation_note": (
                 "The heads are free-running and drop independently. No trigger "

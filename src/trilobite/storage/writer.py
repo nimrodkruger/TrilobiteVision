@@ -58,7 +58,7 @@ import numpy as np
 
 from ..config import StorageConfig
 from ..types import SCIENCE, Frame
-from . import devices, identity
+from . import devices, identity, ledger
 
 log = logging.getLogger(__name__)
 
@@ -461,6 +461,10 @@ class SessionWriter:
         # in the UI, because a session that silently moved to a different disk
         # halfway through is a session you will spend an hour looking for.
         self.notes: list[str] = []
+        # Every still that failed to land, and what was done with the stubs it
+        # left. In state() so the UI can show it; and in the session directory
+        # as `save_failures.json`, so it is still there after the process is.
+        self.save_failures: list[dict[str, Any]] = []
         self.session_dir = self._new_session_dir(self.root)
         log.info("session directory: %s", self.session_dir)
 
@@ -784,6 +788,9 @@ class SessionWriter:
             "total_gb": round(total / 1e9, 1),
             "usable_bytes": max(0, free - self.reserve_for(root)),
             "notes": list(self.notes),
+            "save_failures": len(self.save_failures),
+            "last_save_failure": (self.save_failures[-1]
+                                  if self.save_failures else None),
             # When something last actually landed, and what. A mounted,
             # writable, roomy device tells you nothing about whether the last
             # capture reached it -- and the moment that matters is exactly the
@@ -796,6 +803,43 @@ class SessionWriter:
                 "durability": self._last_write[3],
             }),
         }
+
+    def _record_save_failure(self, stem: str, frame: Frame, exc: BaseException,
+                             sidecar_only: bool = False) -> None:
+        """Note a failed still and take the stubs out of the way.
+
+        A write that fails verification leaves a zero-byte file with a good
+        name. Left in place it sits in the directory looking like a capture --
+        the only thing wrong with it being that it is empty -- so it is renamed
+        `<name>.FAILED` where nobody will glob it as data, and the failure is
+        written beside the session.
+        """
+        moved: list[str] = []
+        folder = self.session_dir / frame.cam_id
+        for suffix in ((".json",) if sidecar_only else (".npy", ".png", ".tif",
+                                                        ".tiff", ".jpg", ".json")):
+            path = folder / f"{stem}{suffix}"
+            try:
+                if path.exists() and (not sidecar_only or path.stat().st_size == 0):
+                    target = path.with_name(path.name + ".FAILED")
+                    path.replace(target)
+                    moved.append(target.name)
+            except OSError:
+                log.exception("could not set aside %s", path)
+        row = {
+            "t_iso": datetime.now().isoformat(),
+            "cam_id": frame.cam_id,
+            "stem": stem,
+            "error": f"{type(exc).__name__}: {exc}",
+            "stubs_renamed": moved,
+            "sidecar_only": sidecar_only,
+        }
+        self.save_failures.append(row)
+        try:
+            body = json.dumps(self.save_failures, indent=2).encode("utf-8")
+            write_durably(self.session_dir / "save_failures.json", body)
+        except OSError:
+            log.exception("could not record the save failure")
 
     def write_session_manifest(self, payload: dict[str, Any]) -> Path:
         """Record the rig configuration once, at startup -- and again in every
@@ -854,6 +898,7 @@ class SessionWriter:
         tag: str = "still",
         label: str | None = None,
         controls: dict[str, Any] | None = None,
+        alignment: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Write a frame and the record of where it came from.
 
@@ -897,7 +942,8 @@ class SessionWriter:
                 self._counter += 1
                 n = self._counter
             return self._save_still_admitted(
-                frame, generation, n, camera_info, tag, label, controls)
+                frame, generation, n, camera_info, tag, label, controls,
+                alignment)
         finally:
             self.done()
 
@@ -910,6 +956,7 @@ class SessionWriter:
         tag: str,
         label: str | None,
         controls: dict[str, Any] | None,
+        alignment: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
 
         # cam_id leads the filename after the tag, so a directory listing sorts
@@ -948,6 +995,7 @@ class SessionWriter:
             # that explicit -- it is quarantined, so `check_and_recover` cannot
             # later hand the session back to it.
             self._note(f"write to {self.session_dir} failed ({exc}); recovering")
+            self._record_save_failure(stem, frame, exc)
             if isinstance(exc, EmptyWriteError):
                 self.quarantine(f"accepted bytes and produced the wrong size: {exc}")
             elif Path(self.root) != Path(self.default_root):
@@ -1012,6 +1060,10 @@ class SessionWriter:
                 "sensor_metadata": _jsonable(frame.meta),
                 "controls": _controls_block(controls, frame.meta),
                 "camera": _jsonable(camera_info or {}),
+                # Whether the grid in `pipeline` can be relied on. A partial
+                # re-alignment after a sensor change is recorded as unverified
+                # here, on the still, rather than only in a log line.
+                "alignment": _jsonable(alignment or {}),
             },
 
             # Frozen at execution, or `ran: false` naming what was bypassed.
@@ -1073,10 +1125,39 @@ class SessionWriter:
                 self._identity.as_dict() if self._identity else None),
         }
 
+        # The ledger line is appended BEFORE the sidecar is written, and again
+        # after. A sidecar can fail to land or be emptied later (the right-hand
+        # stills of 22 October were zero bytes, image and sidecar both), and a
+        # still with no record of what it is cannot be used. The ledger is an
+        # append-only file of its own, carrying the size, the hash and the
+        # geometry that mattered.
+        ledger_row = {
+            "stage": "image", "file": img_path.name, "cam_id": frame.cam_id,
+            "seq": frame.seq, "bytes": img_bytes,
+            "sha256": ledger.sha256_of(img_path),
+            "t_iso": sidecar["t_iso"], "tag": tag, "validity": frame.validity,
+            "shape": sidecar["shape"], "dtype": sidecar["dtype"],
+            "orientation": {
+                k: (camera_info or {}).get(k) for k in
+                ("rotate_deg", "flip_horizontal", "flip_vertical")
+                if (camera_info or {}).get(k) is not None},
+            "pipeline": sidecar["pipeline"],
+            "alignment": _jsonable(alignment or {}),
+            "controls": sidecar["acquisition"]["controls"],
+        }
+        ledger.append_ledger(self.session_dir, ledger_row)
+
         meta_path = img_path.with_suffix(".json")
         payload = json.dumps(sidecar, indent=2).encode("utf-8")
-        write_durably(meta_path, payload)
-        verify_size(meta_path, len(payload))
+        try:
+            write_durably(meta_path, payload)
+            verify_size(meta_path, len(payload))
+        except OSError as exc:
+            self._record_save_failure(stem, frame, exc, sidecar_only=True)
+            raise
+        ledger.append_ledger(self.session_dir, {
+            "stage": "sidecar", "file": meta_path.name, "bytes": len(payload),
+            "image": img_path.name})
 
         # Recorded only here, after BOTH members are on the device and both
         # sizes verified. Setting it earlier would make "last write" mean "last

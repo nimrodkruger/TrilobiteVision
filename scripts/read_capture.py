@@ -817,223 +817,25 @@ def board_from_session(path: Path) -> tuple[int, int] | None:
 #     numbers.
 # ===========================================================================
 
-SUPPORTED_RECORDING_SCHEMA = 1
-
-
-@dataclass
-class Recording:
-    """One recording directory: its journal, its heads, its losses."""
-
-    path: Path
-    journal: dict[str, Any] = field(default_factory=dict)
-    heads: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
-
-    @property
-    def kind(self) -> str:
-        return str(self.journal.get("kind") or "unknown")
-
-    @property
-    def plan(self) -> dict[str, Any]:
-        return self.journal.get("plan") or {}
-
-    @property
-    def complete(self) -> bool:
-        """A burst journal has no `complete` key; its presence IS completion."""
-        return bool(self.journal.get("complete", self.kind == "burst"))
-
-    @property
-    def validity_ceiling(self) -> str:
-        return str(self.plan.get("validity_ceiling") or "unknown")
-
-    @property
-    def pixels_oriented(self) -> bool:
-        """Were the stored pixels already turned when they were written?
-
-        The journal states this explicitly, including when it is False, so an
-        absent key is never read as "nothing to do". A recording from the
-        picamera2 path stores sensor-frame pixels and this is False; one from
-        an offline backend went through `capture_full`, which orients, and this
-        is True. Applying the transform twice is a silent error, which is why
-        the flag exists rather than being inferred from the rotation being
-        non-zero.
-        """
-        return bool(self.plan.get("pixels_oriented", False))
-
-    def orientation(self, cam_id: str) -> dict[str, Any]:
-        """The transform this reader must APPLY. Empty when already applied."""
-        if self.pixels_oriented:
-            return {}
-        return (self.plan.get("orientation") or {}).get(cam_id, {})
-
-    def orientation_recorded(self, cam_id: str) -> dict[str, Any]:
-        """What the camera's orientation was, applied or not. For reporting."""
-        return (self.plan.get("orientation") or {}).get(cam_id, {})
-
-    def head_summary(self, cam_id: str) -> dict[str, Any]:
-        return (self.journal.get("heads") or {}).get(cam_id, {})
-
-    # -- the frames ------------------------------------------------------
-
-    def frames(self, cam_id: str):
-        """Yield `(record, pixels)` in stored order, oriented for viewing.
-
-        Memory-mapped, so a 57 GB recording can be stepped through on a laptop:
-        `np.load(..., mmap_mode="r")` reads the header and nothing else, and
-        each frame is faulted in as it is touched.
-
-        `record` is the index entry, which carries the sequence number **as
-        exposed**. Callers that care about timing must use `record["seq"]` and
-        `record["sensor_timestamp"]`, never the position in this generator.
-        """
-        for chunk in self.heads.get(cam_id, []):
-            arr = np.load(chunk["npy"], mmap_mode="r")
-            records = chunk["index"].get("frames") or []
-            if len(records) != arr.shape[0]:
-                print(f"warning: {Path(chunk['npy']).name} holds "
-                      f"{arr.shape[0]} frames and its index names "
-                      f"{len(records)}. The index is authoritative; the extra "
-                      f"rows are an interrupted write.", file=sys.stderr)
-            for i, record in enumerate(records[: arr.shape[0]]):
-                yield record, _apply_orientation(
-                    np.asarray(arr[i]), self.orientation(cam_id))
-
-    def frame_at(self, cam_id: str, seq: int):
-        """One frame by its EXPOSED sequence number, or None if it was dropped."""
-        for record, pixels in self.frames(cam_id):
-            if int(record["seq"]) == int(seq):
-                return record, pixels
-        return None
-
-    def accounting(self) -> dict[str, Any]:
-        """Kept, dropped and unaccounted, recomputed from the files.
-
-        Recomputed rather than read out of the journal, deliberately. The
-        journal says what the rig believed; this says what is on the disk, and
-        the acceptance criterion for the whole stage is that they agree.
-        """
-        out: dict[str, Any] = {"heads": {}, "unaccounted": 0}
-        for cam_id in sorted(self.heads):
-            seqs: list[int] = []
-            for chunk in self.heads[cam_id]:
-                seqs.extend(int(f["seq"]) for f in chunk["index"].get("frames") or [])
-            summary = self.head_summary(cam_id)
-            exposed_claimed = int(summary.get("frames_exposed") or 0)
-            exposed_seen = (seqs[-1] - seqs[0] + 1) if seqs else 0
-            gaps = []
-            for a, b in zip(seqs, seqs[1:], strict=False):
-                if b > a + 1:
-                    gaps.append((a + 1, b - 1))
-            row = {
-                "stored_on_disk": len(seqs),
-                "stored_claimed": int(summary.get("frames_stored") or 0),
-                "exposed_claimed": exposed_claimed,
-                "exposed_span": exposed_seen,
-                "dropped_claimed": int(summary.get("frames_dropped") or 0),
-                "dropped_in_gaps": sum(b - a + 1 for a, b in gaps),
-                "gaps": len(gaps),
-                "longest_gap_frames": max((b - a + 1 for a, b in gaps), default=0),
-                "first_seq": seqs[0] if seqs else None,
-                "last_seq": seqs[-1] if seqs else None,
-            }
-            # A frame the rig says it exposed that is neither on the disk nor
-            # inside a gap. This is the number the stage's acceptance criterion
-            # is written against, and it is checked here rather than trusted.
-            row["unaccounted"] = max(
-                0, exposed_claimed - len(seqs) - row["dropped_in_gaps"]) \
-                if exposed_claimed else 0
-            row["agrees"] = (row["stored_on_disk"] == row["stored_claimed"]
-                             and row["unaccounted"] == 0)
-            out["heads"][cam_id] = row
-            out["unaccounted"] += row["unaccounted"]
-        out["agrees"] = all(h["agrees"] for h in out["heads"].values())
-        return out
-
-    def inter_head_offset_ms(self) -> np.ndarray | None:
-        """Nearest-neighbour SensorTimestamp difference, for exactly two heads.
-
-        The honest statement of this rig's stereo timing, and the reason the
-        journal refuses to claim synchronisation: these sensors are
-        free-running, so this is a distribution rather than a number.
-        """
-        if len(self.heads) != 2:
-            return None
-        stamps = []
-        for cam_id in sorted(self.heads):
-            t = [f.get("sensor_timestamp") for chunk in self.heads[cam_id]
-                 for f in (chunk["index"].get("frames") or [])]
-            t = np.array([v for v in t if v is not None], dtype=np.int64)
-            if t.size == 0:
-                return None
-            stamps.append(t)
-        a, b = stamps
-        if b.size < 2:
-            return (a - b[0]) / 1e6
-        idx = np.searchsorted(b, a).clip(1, b.size - 1)
-        left, right = b[idx - 1], b[idx]
-        pick = np.where(np.abs(a - left) <= np.abs(a - right), left, right)
-        return (a - pick) / 1e6
-
-
-def _apply_orientation(pixels: np.ndarray, orient: dict[str, Any]) -> np.ndarray:
-    """Rotate and flip stored sensor pixels into the frame the operator saw.
-
-    The same order the rig uses at acquisition: rotate clockwise first, then
-    the mirrors, so "flip horizontal" means "flip what I am looking at" rather
-    than "flip the sensor". Getting the order wrong is wrong only for the two
-    combinations that include a quarter turn AND a mirror, which is exactly the
-    kind of error that survives a casual check.
-    """
-    out = pixels
-    turns = (int(orient.get("rotate_deg") or 0) // 90) % 4
-    if turns:
-        # Clockwise as seen in the image, which is k=-turns for np.rot90.
-        out = np.rot90(out, k=-turns)
-    if orient.get("flip_horizontal"):
-        out = out[:, ::-1]
-    if orient.get("flip_vertical"):
-        out = out[::-1, :]
-    return np.ascontiguousarray(out)
-
-
-def is_recording(path: Path) -> bool:
-    return (Path(path) / "recording.json").exists()
+# The recording format is interpreted in one place, the library, so this script
+# and the offline calibration pipeline cannot drift apart. The script keeps its
+# CLI contract: library errors become SystemExit with the same messages.
+# Re-exported: callers and tests read the supported schema from this script.
+from trilobite.recording.reader import (  # noqa: E402
+    SUPPORTED_RECORDING_SCHEMA,  # noqa: E402,F401
+    Recording,
+    RecordingError,
+    is_recording,
+)
+from trilobite.recording.reader import apply_orientation as _apply_orientation  # noqa: E402,F401
+from trilobite.recording.reader import open_recording as _open_recording  # noqa: E402
 
 
 def open_recording(path: Path) -> Recording:
-    path = Path(path)
-    journal = json.loads((path / "recording.json").read_text(encoding="utf-8"))
-
-    schema = journal.get("schema")
-    if schema is not None and int(schema) > SUPPORTED_RECORDING_SCHEMA:
-        raise SystemExit(
-            f"{path.name}: recording schema {schema}, and this reader "
-            f"understands up to {SUPPORTED_RECORDING_SCHEMA}. Refused rather "
-            f"than half-read -- update the reader from the commit that wrote "
-            f"the recording.")
-
-    rec = Recording(path=path, journal=journal)
-    for head_dir in sorted(p for p in path.iterdir() if p.is_dir()):
-        chunks = []
-        for npy in sorted(head_dir.glob("*.npy")):
-            index_path = npy.with_suffix(".index.json")
-            if not index_path.exists():
-                # A chunk with no index is an interrupted write. It is NOT
-                # readable as data: without the index there is no record of
-                # which exposures those frames were, so treating them as
-                # consecutive would invent a timeline.
-                print(f"warning: {npy.name} has no index beside it. It is an "
-                      f"interrupted write and is being skipped -- its frames "
-                      f"cannot be placed in time.", file=sys.stderr)
-                continue
-            chunks.append({
-                "npy": npy,
-                "index": json.loads(index_path.read_text(encoding="utf-8")),
-            })
-        if chunks:
-            rec.heads[head_dir.name] = chunks
-    if not rec.heads:
-        raise SystemExit(f"{path}: a journal, but no readable chunks under it")
-    return rec
+    try:
+        return _open_recording(path)
+    except RecordingError as exc:
+        raise SystemExit(str(exc)) from None
 
 
 def describe_recording(rec: Recording) -> None:

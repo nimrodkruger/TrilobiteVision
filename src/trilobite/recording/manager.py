@@ -61,6 +61,18 @@ def meta_from_frame(frame: Any) -> FrameMeta:
     stamp = meta.get("SensorTimestamp")
     reservations = tuple(meta.get("raw_reservations") or ())
     observed = meta.get("raw_observed_max")
+
+    def number(key: str, cast: Any) -> Any:
+        # Effective controls come from the frame's own metadata and are NOT
+        # backfilled from the request. bool is excluded because it is an int.
+        v = meta.get(key)
+        return cast(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    levels = meta.get("SensorBlackLevels")
+    try:
+        black = tuple(int(v) for v in levels) if levels is not None else None
+    except (TypeError, ValueError):
+        black = None
     return FrameMeta(
         seq=int(frame.seq),
         t_mono=float(frame.t_mono),
@@ -69,6 +81,10 @@ def meta_from_frame(frame: Any) -> FrameMeta:
         validity=str(frame.validity),
         reservations=reservations,
         observed_max=int(observed) if isinstance(observed, (int, float)) else None,
+        exposure_time=number("ExposureTime", int),
+        analogue_gain=number("AnalogueGain", float),
+        digital_gain=number("DigitalGain", float),
+        black_levels=black,
     )
 
 
@@ -100,6 +116,14 @@ class RecordingManager:
         # which is a refusal rather than something to work around.
         self.rate_setter: Any = None
         self._rate_applied: dict[str, Any] = {}
+        # Set by the Application, all optional, all called from the web thread
+        # and so all required to be safe there (no camera access):
+        #   snapshot_provider(cam_id)    -> that head's geometry snapshot
+        #   orientation_provider(cam_id) -> {orientation, width, height, oriented}
+        #   alignment_gate(heads)        -> reasons the optics cannot be trusted
+        self.snapshot_provider: Any = None
+        self.orientation_provider: Any = None
+        self.alignment_gate: Any = None
 
         self._entered: set[str] = set()
         self._loops: set[str] = set()
@@ -148,6 +172,47 @@ class RecordingManager:
                                 else int(sample_bits)),
                 "alignment": str(alignment),
                 "mono": bool(mono)}
+
+    def update_geometry(self, cam_id: str, orientation: dict[str, Any],
+                        width: int, height: int, oriented: bool) -> bool:
+        """Re-state a head's orientation and frame after it has changed.
+
+        `register` is called once, when the camera opens, and the orientation it
+        was given is then what every plan carries. But the configured
+        orientation is not final at that moment: the saved state is restored
+        AFTER the cameras open, and the operator can turn a camera later still.
+        The recordings of 22 October carried the open-time 0 degrees while the
+        stills, and the configuration, said 90.
+
+        Refused while a recording is armed or running, because the plan and the
+        buffers were sized for the frame as it was then.
+        """
+        with self._lock:
+            g = self.geometry.get(cam_id)
+            if g is None or self.active is not None or self.burst.unsaved:
+                return False
+            new = {"orientation": dict(orientation), "width": int(width),
+                   "height": int(height), "oriented": bool(oriented)}
+            if all(g.get(k) == v for k, v in new.items()):
+                return False
+            g.update(new)
+            return True
+
+    def refresh_geometry(self) -> list[str]:
+        """Pull every head's CURRENT orientation. Returns what changed."""
+        changed: list[str] = []
+        provider = self.orientation_provider
+        if provider is None:
+            return changed
+        for cam_id in list(self.geometry):
+            try:
+                live = provider(cam_id)
+            except Exception:                              # noqa: BLE001
+                log.exception("%s: could not read the live orientation", cam_id)
+                continue
+            if live and self.update_geometry(cam_id, **live):
+                changed.append(cam_id)
+        return changed
 
     def unregister(self, cam_id: str) -> None:
         with self._lock:
@@ -533,6 +598,9 @@ class RecordingManager:
 
     def plan(self, key: str, fps: float,
              duration_s: float | None = None) -> Plan:
+        # The orientation registered at camera open is not the one in force
+        # now if the state was restored or the operator turned the camera since.
+        self.refresh_geometry()
         w, h, sensor_fps = self.common_geometry()
         if fps > sensor_fps * 1.001:
             raise ValueError(
@@ -545,6 +613,97 @@ class RecordingManager:
                          for c, g in self.geometry.items()},
             oriented=self.oriented,
             delivered_bits=self.delivered_bits())
+
+    # -- what the recording will say about the optics --------------------
+
+    def arm_context(self, plan: Plan,
+                    allow_unverified_alignment: bool = False) -> dict[str, Any]:
+        """Snapshot the geometry, orientation and settings the recording will
+        be journalled with, and refuse to arm on an alignment nobody verified.
+
+        Captured at ARM, and labelled so: the operator can still touch the grid
+        between arm and Start, so `start_continuous` takes a second snapshot and
+        records what differed.
+
+        The gate is about the optics, not the plan. After a sensor change the
+        saved MLA alignment is deliberately not restored, and the values left in
+        the session are a partial re-alignment nobody has checked. A recording
+        made on that is a recording whose lenslet geometry is wrong by tens of
+        pixels at the edge and says nothing of the kind. `allow_unverified_
+        alignment` is the deliberate override, per call and never remembered,
+        and when it is used the journal says so.
+        """
+        blocked: list[str] = []
+        if self.alignment_gate is not None:
+            blocked = list(self.alignment_gate(tuple(plan.heads)) or [])
+        if blocked and not allow_unverified_alignment:
+            raise RuntimeError(
+                "the MLA alignment has not been verified, so a calibration "
+                "recording is refused: " + "; ".join(blocked) + ". Re-align the "
+                "grid and confirm it (POST /api/alignment/<head>/confirm), or "
+                "arm with allow_unverified_alignment to record anyway -- the "
+                "journal will say that you did.")
+        heads: dict[str, Any] = {}
+        for cam_id in plan.heads:
+            snap: dict[str, Any] = {}
+            if self.snapshot_provider is not None:
+                try:
+                    snap = dict(self.snapshot_provider(cam_id) or {})
+                except Exception as exc:                   # noqa: BLE001
+                    log.exception("%s: geometry snapshot failed", cam_id)
+                    snap = {"error": f"{type(exc).__name__}: {exc}"}
+            planned = (plan.orientation or {}).get(cam_id) or {}
+            configured = snap.get("orientation")
+            snap["orientation_in_plan"] = dict(planned)
+            snap["plan_orientation_matches_configured"] = (
+                None if configured is None else dict(planned) == dict(configured))
+            heads[cam_id] = snap
+        return {
+            "geometry": {
+                "captured_at": "arm",
+                "t_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "heads": heads,
+            },
+            "alignment_gate": {
+                "blocked": bool(blocked),
+                "reasons": blocked,
+                "overridden": bool(blocked and allow_unverified_alignment),
+            },
+            "session_json_is_initial_state_only": True,
+        }
+
+    @staticmethod
+    def _drift(armed: dict[str, Any], now: dict[str, Any]) -> list[str]:
+        """Which parts of a head's snapshot differ between arm and Start."""
+        out: list[str] = []
+        for key in ("orientation", "mla", "controls_requested"):
+            if armed.get(key) != now.get(key):
+                out.append(key)
+        return out
+
+    def _geometry_at_start(self, recorder: Any) -> None:
+        """Second snapshot, at Start, beside the arm-time one."""
+        ctx = getattr(recorder, "context", None)
+        if not ctx or self.snapshot_provider is None:
+            return
+        armed = (ctx.get("geometry") or {}).get("heads") or {}
+        heads: dict[str, Any] = {}
+        changed: dict[str, list[str]] = {}
+        for cam_id, was in armed.items():
+            try:
+                snap = dict(self.snapshot_provider(cam_id) or {})
+            except Exception:                              # noqa: BLE001
+                continue
+            heads[cam_id] = snap
+            diff = self._drift(was, snap)
+            if diff:
+                changed[cam_id] = diff
+        ctx["geometry_at_start"] = {
+            "captured_at": "start",
+            "t_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "heads": heads,
+            "changed_since_arm": changed,
+        }
 
     # -- the rate rung ---------------------------------------------------
 
@@ -644,14 +803,16 @@ class RecordingManager:
 
     def arm_burst(self, key: str, fps: float,
                   duration_s: float | None = None,
-                  frames: int | None = None) -> dict[str, Any]:
+                  frames: int | None = None,
+                  allow_unverified_alignment: bool = False) -> dict[str, Any]:
         with self._lock:
             self._require_free(BURST)
             plan = self.plan(key, fps, duration_s)
+            context = self.arm_context(plan, allow_unverified_alignment)
             self._apply_rate(plan)
             try:
                 self._arm_reduction(plan)
-                out = self.burst.arm(plan, frames=frames)
+                out = self.burst.arm(plan, frames=frames, context=context)
             except BaseException:
                 self._restore_rate()
                 raise
@@ -665,6 +826,7 @@ class RecordingManager:
         if missing:
             self.burst.stop(reason=f"no frames from {', '.join(missing)}")
             raise RuntimeError(_missing_heads(missing, wait_s))
+        self._geometry_at_start(self.burst)
         out["heads_confirmed"] = list(confirmed)
         return out
 
@@ -703,16 +865,18 @@ class RecordingManager:
                        duration_s: float | None = None,
                        internal_ok: bool = False,
                        max_drop_fraction: float | None = None,
-                       slots: int | None = None) -> dict[str, Any]:
+                       slots: int | None = None,
+                       allow_unverified_alignment: bool = False) -> dict[str, Any]:
         with self._lock:
             self._require_free(CONTINUOUS)
             plan = self.plan(key, fps, duration_s)
+            context = self.arm_context(plan, allow_unverified_alignment)
             self._apply_rate(plan)
             try:
                 self._arm_reduction(plan)
                 out = self.continuous.arm(
                     plan, slots=slots, internal_ok=internal_ok,
-                    max_drop_fraction=max_drop_fraction)
+                    max_drop_fraction=max_drop_fraction, context=context)
             except BaseException:
                 self._restore_rate()
                 raise
@@ -731,6 +895,7 @@ class RecordingManager:
                 with self._lock:
                     self.active = None
             raise RuntimeError(_missing_heads(missing, wait_s))
+        self._geometry_at_start(self.continuous)
         # The heads OBSERVED in the recording branch, not the plan's heads.
         # They differ only when a head has no capture loop behind it, which in
         # production does not happen and in a test means the test is driving

@@ -59,6 +59,7 @@ import numpy as np
 from .. import health
 from ..config import StorageConfig
 from ..storage.writer import SessionWriter, StorageRefused
+from . import provenance
 from .buffer import FrameBuffer, FrameMeta, PrefaultFailed
 from .chunks import RECORDING_SCHEMA, ChunkWriter, Journal
 from .ladder import Plan
@@ -101,6 +102,9 @@ class BurstRecorder:
         self.last_error: str | None = None
         self.last_result: dict[str, Any] | None = None
         self.arm_report: dict[str, Any] = {}
+        # Geometry / alignment / settings captured at arm, written into the
+        # journal verbatim. See RecordingManager.arm_context.
+        self.context: dict[str, Any] = {}
 
     # -- sizing ----------------------------------------------------------
 
@@ -142,7 +146,8 @@ class BurstRecorder:
 
     # -- arming ----------------------------------------------------------
 
-    def arm(self, plan: Plan, frames: int | None = None) -> dict[str, Any]:
+    def arm(self, plan: Plan, frames: int | None = None,
+            context: dict[str, Any] | None = None) -> dict[str, Any]:
         """Allocate and prefault the buffers. Refuses over an unsaved burst."""
         with self._lock:
             if self.state in (RECORDING, ARMING, SAVING):
@@ -181,6 +186,7 @@ class BurstRecorder:
         with self._lock:
             self.plan = plan
             self.buffers = buffers
+            self.context = dict(context or {})
             self.state = ARMED
             self.started_at = None
             self.stopped_at = None
@@ -340,6 +346,8 @@ class BurstRecorder:
             cw.write_block(buf.view(), buf.meta)
             cw.close()
             heads[cam_id] = cw.summary()
+            heads[cam_id]["effective_controls"] = (
+                provenance.ControlTracker.from_metas(buf.meta).report())
             total_bytes += cw.bytes_written
         elapsed = time.perf_counter() - t0
 
@@ -360,6 +368,7 @@ class BurstRecorder:
                 round(self.stopped_at - self.started_at, 3)
                 if self.started_at and self.stopped_at else None),
             "arm": self.arm_report,
+            **self.context,
             "heads": heads,
             "bytes": total_bytes,
             "gb": round(total_bytes / 1e9, 3),
@@ -378,6 +387,7 @@ class BurstRecorder:
         }
         payload["inter_head_offset"] = _offsets(self.buffers)
         Journal(root, payload).write()
+        provenance.write_integrity(root)
         return payload
 
     def discard(self) -> dict[str, Any]:

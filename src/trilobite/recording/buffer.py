@@ -90,6 +90,20 @@ class FrameMeta:
     validity: str
     reservations: tuple[str, ...] = ()
     observed_max: int | None = None
+    # The EFFECTIVE controls for this frame, as the driver reported them in the
+    # frame's own metadata -- never backfilled from a request. Same names and
+    # units as the still sidecars' `acquisition.controls.effective`, so a video
+    # frame and a still can be dark-matched without a translation table. None
+    # means the driver did not report it, which is a statement rather than a
+    # gap to be filled. Written per frame because they CAN change mid-recording
+    # (auto-exposure, a control submitted while recording), and a per-recording
+    # value would then be wrong for most of the frames.
+    exposure_time: int | None = None
+    analogue_gain: float | None = None
+    digital_gain: float | None = None
+    # Static per sensor mode, so carried here only for the recorder to note the
+    # first one it sees. Deliberately NOT serialised per frame by `as_dict`.
+    black_levels: tuple[int, ...] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -99,6 +113,12 @@ class FrameMeta:
             "sensor_timestamp": self.sensor_timestamp,
             "validity": self.validity,
         }
+        if self.exposure_time is not None:
+            out["ExposureTime"] = self.exposure_time
+        if self.analogue_gain is not None:
+            out["AnalogueGain"] = self.analogue_gain
+        if self.digital_gain is not None:
+            out["DigitalGain"] = self.digital_gain
         if self.reservations:
             out["reservations"] = list(self.reservations)
         if self.observed_max is not None:
