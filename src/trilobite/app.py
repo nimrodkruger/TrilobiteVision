@@ -114,7 +114,9 @@ def _identity_differences(saved: dict[str, Any],
     for key in ("model", "frame_shape", "mono", "raw_format",
                 "sample_bits", "pixel_pitch_mm"):
         was, now = saved.get(key), live.get(key)
-        if was in (None, "", []) or now in (None, "", []):
+        # "unknown" is what a raw format reads as before it is negotiated: it
+        # states nothing about the sensor.
+        if was in (None, "", [], "unknown") or now in (None, "", [], "unknown"):
             continue
         if was != now:
             out.append(f"{key} was {was!r}, now {now!r}")
@@ -185,17 +187,6 @@ class CameraRuntime:
         # apply_state. Surfaced in status() so it is visible rather than only
         # logged once at startup.
         self.sensor_changed: list[str] = []
-        # Reasons the MLA alignment cannot be trusted, cleared only by an
-        # explicit operator confirmation (`confirm_alignment`). Unlike
-        # `sensor_changed` -- which is a note about what happened at start-up --
-        # this one GATES recording, and it survives a restart: it is saved in
-        # the state file, because the alignment is exactly as unverified after
-        # the restart as before it.
-        self.alignment_unverified: list[str] = []
-        self.alignment_flagged_t: float | None = None
-        self.alignment_confirmed_t: float | None = None
-        self.alignment_confirmed_note: str | None = None
-        self._flag_params: dict[str, Any] | None = None
         # start and stop are mutually exclusive. Two threads interleaving them
         # is how a second worker gets launched against a live source.
         self._lifecycle_lock = threading.RLock()
@@ -245,45 +236,7 @@ class CameraRuntime:
         return bool(self.recorder.update_geometry(
             self.cam_id, **self.recorder_geometry()))
 
-    # -- the optics: snapshot and trust ----------------------------------
-
-    def alignment_record(self) -> dict[str, Any]:
-        """Whether the MLA alignment may be relied on, and why not."""
-        mla = self.mla_stage()
-        edited = None
-        if self.alignment_unverified and self._flag_params is not None and mla is not None:
-            now = mla.params.model_dump()
-            edited = any(now.get(k) != self._flag_params.get(k)
-                         for k in ("pitch_px", "rotation_deg", "offset_x", "offset_y"))
-        return {
-            "needs_realignment": bool(self.alignment_unverified),
-            "reasons": list(self.alignment_unverified),
-            "flagged_t": self.alignment_flagged_t,
-            # A grid that has been touched since the flag is a PARTIAL
-            # re-alignment. It is recorded as such and is still not verified.
-            "grid_edited_since_flag": edited,
-            "confirmed_t": self.alignment_confirmed_t,
-            "confirmed_note": self.alignment_confirmed_note,
-            "sensor_changed": list(self.sensor_changed),
-        }
-
-    def flag_alignment(self, reasons: list[str]) -> None:
-        mla = self.mla_stage()
-        self.alignment_unverified = list(reasons)
-        self.alignment_flagged_t = time.time()
-        self.alignment_confirmed_t = None
-        self.alignment_confirmed_note = None
-        self._flag_params = mla.params.model_dump() if mla is not None else None
-
-    def confirm_alignment(self, note: str | None = None) -> dict[str, Any]:
-        """The operator's statement that the grid has been checked against the
-        imagery. Deliberately explicit: nothing the software can do on its own
-        verifies an alignment, and editing the grid is not verification."""
-        self.alignment_unverified = []
-        self.alignment_confirmed_t = time.time()
-        self.alignment_confirmed_note = (note or "").strip() or None
-        self._flag_params = None
-        return self.alignment_record()
+    # -- the optics: snapshot ---------------------------------------------
 
     def geometry_snapshot(self) -> dict[str, Any]:
         """Everything about this head's optics that a recording is read against.
@@ -294,10 +247,11 @@ class CameraRuntime:
         mla = self.mla_stage()
         out: dict[str, Any] = {
             "cam_id": self.cam_id,
+            # Operator-stated optical-setup identity (config), null when unstated.
+            "hardware_tag": self.cfg.hardware_tag,
             "orientation": dict(self.source.orientation),
             "pixels_oriented": bool(self.source.records_oriented),
             "mla": None,
-            "alignment": self.alignment_record(),
             "controls_requested": self.source.requested_controls(),
             "fps_configured": float(self.cfg.fps),
         }
@@ -607,10 +561,6 @@ class CameraRuntime:
             tag=tag,
             label=self.label,
             controls=self.source.requested_controls(),
-            # Whether the grid in this sidecar can be relied on. A still taken
-            # while the alignment is flagged is recorded, not refused -- the
-            # operator needs stills to RE-align -- but it says so.
-            alignment=self.alignment_record(),
         )
 
     def capture_still(self, raw: bool = True, tag: str = "still") -> dict[str, Any]:
@@ -765,7 +715,6 @@ class CameraRuntime:
             # know their alignment did not carry over at the moment they are
             # wondering why the grid is wrong.
             "sensor_changed": list(self.sensor_changed),
-            "alignment": self.alignment_record(),
             # The command queue. `max_depth` and `max_age_s` are the two a
             # bench run reads: if neither ever approached its bound, the
             # capacity is not what is limiting anything.
@@ -828,10 +777,6 @@ class CameraRuntime:
             # pipeline block is the part that matters -- the alignment is in
             # sensor pixels and is not transferable.
             "sensor_identity": self.sensor_identity(),
-            # Saved so the gate survives a restart: the alignment is exactly as
-            # unverified afterwards as before.
-            "alignment_unverified": list(self.alignment_unverified),
-            "alignment_flagged_t": self.alignment_flagged_t,
         }
 
     def sensor_identity(self) -> dict[str, Any]:
@@ -896,12 +841,6 @@ class CameraRuntime:
                                             self.sensor_identity())
         if differences:
             self.sensor_changed = list(differences)
-            self.alignment_flagged_t = time.time()
-            self.alignment_unverified = [
-                "the sensor changed since this alignment was saved ("
-                + "; ".join(differences) + "), so the saved MLA alignment was "
-                "not restored and the grid is unverified"]
-            self.alignment_confirmed_t = None
             notes.append(
                 f"{self.cam_id}: the saved state was written for a different "
                 f"sensor ({'; '.join(differences)}). Orientation HAS been "
@@ -912,15 +851,6 @@ class CameraRuntime:
                 f"file.")
             state = {k: v for k, v in state.items()
                      if k not in self.SENSOR_SPECIFIC_STATE}
-
-        # A gate saved by an earlier run stands until the operator confirms. It
-        # is restored whether or not THIS start found a sensor change: the
-        # change was found the first time, and the alignment has not been
-        # verified since.
-        saved_flag = state.get("alignment_unverified") or []
-        if saved_flag and not self.alignment_unverified:
-            self.alignment_unverified = [str(r) for r in saved_flag]
-            self.alignment_flagged_t = state.get("alignment_flagged_t")
 
         # Orientation before the pipeline, for reading rather than for
         # correctness: what actually matters is that both are in place before
@@ -991,7 +921,6 @@ class Application:
         # into a camera. These read configuration and stage parameters only.
         self.recording.snapshot_provider = self._geometry_snapshot
         self.recording.orientation_provider = self._recorder_geometry
-        self.recording.alignment_gate = self.alignment_blockers
         self.started_at = time.time()
         # Declared before a session, frozen once one starts. Persisted with
         # everything else so the board and acceptance settings survive a
@@ -1030,15 +959,6 @@ class Application:
         if cam is None or not cam.source.is_open:
             return None
         return cam.recorder_geometry()
-
-    def alignment_blockers(self, heads: tuple[str, ...]) -> list[str]:
-        """Reasons a calibration recording must not be made on these heads."""
-        out: list[str] = []
-        for cam_id in heads:
-            cam = self.cameras.get(cam_id)
-            if cam is not None and cam.alignment_unverified:
-                out.append(f"{cam_id}: " + "; ".join(cam.alignment_unverified))
-        return out
 
     # -- calibration ------------------------------------------------------
 

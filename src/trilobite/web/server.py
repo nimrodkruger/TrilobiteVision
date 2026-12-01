@@ -121,14 +121,6 @@ class RecordingArmRequest(RecordingPlanRequest):
     # which is step 3 of the plan's bench test.
     frames: int | None = None
     slots: int | None = None
-    # Per request, never remembered, like internal_ok: arm even though a head's
-    # MLA alignment is flagged as unverified. The journal records that it was
-    # overridden.
-    allow_unverified_alignment: bool = False
-
-
-class AlignmentConfirmRequest(BaseModel):
-    note: str | None = None
 
 
 class RecordingSaveRequest(BaseModel):
@@ -457,29 +449,6 @@ def create_app(application: Application) -> FastAPI:
                 if locked else ""
             ),
         }
-
-    @api.get("/api/alignment")
-    def read_alignment() -> dict[str, Any]:
-        """Whether each head's MLA alignment may be relied on."""
-        return {cid: cam.alignment_record()
-                for cid, cam in application.cameras.items()}
-
-    @api.post("/api/alignment/{cam_id}/confirm")
-    def confirm_alignment(cam_id: str, body: AlignmentConfirmRequest
-                          ) -> dict[str, Any]:
-        """The operator's statement that this head's grid has been CHECKED
-        against the imagery.
-
-        After a sensor change the saved alignment is not restored, and until
-        someone says otherwise the grid is treated as unverified and calibration
-        recordings are refused. Editing the grid does not clear that: a partial
-        re-alignment is exactly what it exists to catch. This does, and the
-        note and time are recorded in every sidecar and journal afterwards.
-        """
-        cam = _cam(cam_id)
-        out = cam.confirm_alignment(body.note)
-        application.mark_dirty()
-        return out
 
     @api.get("/api/orientation/{cam_id}")
     def read_orientation(cam_id: str) -> dict[str, Any]:
@@ -966,12 +935,10 @@ def create_app(application: Application) -> FastAPI:
         """
         if body.kind == "burst":
             return _rec(application.recording.arm_burst, body.format, body.fps,
-                        body.duration_s, body.frames,
-                        allow_unverified_alignment=body.allow_unverified_alignment)
+                        body.duration_s, body.frames)
         return _rec(application.recording.arm_continuous, body.format,
                     body.fps, body.duration_s, body.internal_ok,
-                    body.max_drop_fraction, body.slots,
-                    allow_unverified_alignment=body.allow_unverified_alignment)
+                    body.max_drop_fraction, body.slots)
 
     @api.post("/api/recording/start")
     def recording_start(body: RecordingKind) -> dict[str, Any]:

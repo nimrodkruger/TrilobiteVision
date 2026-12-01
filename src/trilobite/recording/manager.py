@@ -26,6 +26,7 @@ from . import burst as burst_mod
 from . import continuous as cont_mod
 from . import ladder
 from . import preflight as preflight_mod
+from . import provenance as provenance_mod
 from .buffer import FrameMeta
 from .ladder import Plan, enumerate_plans
 
@@ -120,10 +121,8 @@ class RecordingManager:
         # and so all required to be safe there (no camera access):
         #   snapshot_provider(cam_id)    -> that head's geometry snapshot
         #   orientation_provider(cam_id) -> {orientation, width, height, oriented}
-        #   alignment_gate(heads)        -> reasons the optics cannot be trusted
         self.snapshot_provider: Any = None
         self.orientation_provider: Any = None
-        self.alignment_gate: Any = None
 
         self._entered: set[str] = set()
         self._loops: set[str] = set()
@@ -616,33 +615,15 @@ class RecordingManager:
 
     # -- what the recording will say about the optics --------------------
 
-    def arm_context(self, plan: Plan,
-                    allow_unverified_alignment: bool = False) -> dict[str, Any]:
+    def arm_context(self, plan: Plan) -> dict[str, Any]:
         """Snapshot the geometry, orientation and settings the recording will
-        be journalled with, and refuse to arm on an alignment nobody verified.
+        be journalled with.
 
-        Captured at ARM, and labelled so: the operator can still touch the grid
-        between arm and Start, so `start_continuous` takes a second snapshot and
-        records what differed.
-
-        The gate is about the optics, not the plan. After a sensor change the
-        saved MLA alignment is deliberately not restored, and the values left in
-        the session are a partial re-alignment nobody has checked. A recording
-        made on that is a recording whose lenslet geometry is wrong by tens of
-        pixels at the edge and says nothing of the kind. `allow_unverified_
-        alignment` is the deliberate override, per call and never remembered,
-        and when it is used the journal says so.
+        Captured at ARM, after the plan's frame rate has been requested, and
+        labelled so: the operator can still touch the grid between arm and
+        Start, so `start_continuous` takes a second snapshot and records what
+        differed.
         """
-        blocked: list[str] = []
-        if self.alignment_gate is not None:
-            blocked = list(self.alignment_gate(tuple(plan.heads)) or [])
-        if blocked and not allow_unverified_alignment:
-            raise RuntimeError(
-                "the MLA alignment has not been verified, so a calibration "
-                "recording is refused: " + "; ".join(blocked) + ". Re-align the "
-                "grid and confirm it (POST /api/alignment/<head>/confirm), or "
-                "arm with allow_unverified_alignment to record anyway -- the "
-                "journal will say that you did.")
         heads: dict[str, Any] = {}
         for cam_id in plan.heads:
             snap: dict[str, Any] = {}
@@ -663,20 +644,20 @@ class RecordingManager:
                 "captured_at": "arm",
                 "t_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "heads": heads,
-            },
-            "alignment_gate": {
-                "blocked": bool(blocked),
-                "reasons": blocked,
-                "overridden": bool(blocked and allow_unverified_alignment),
+                # Per-head operator-stated optical identity, null when unstated
+                # (CameraConfig.hardware_tag). Advisory: never gates recording.
+                "hardware_tags": {c: h.get("hardware_tag") for c, h in heads.items()},
             },
             "session_json_is_initial_state_only": True,
+            # The code that wrote this recording (git checkout of the capture host).
+            "software": provenance_mod.software_identity(),
         }
 
     @staticmethod
     def _drift(armed: dict[str, Any], now: dict[str, Any]) -> list[str]:
         """Which parts of a head's snapshot differ between arm and Start."""
         out: list[str] = []
-        for key in ("orientation", "mla", "controls_requested"):
+        for key in ("orientation", "mla", "controls_requested", "hardware_tag"):
             if armed.get(key) != now.get(key):
                 out.append(key)
         return out
@@ -702,6 +683,7 @@ class RecordingManager:
             "captured_at": "start",
             "t_iso": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "heads": heads,
+            "hardware_tags": {c: h.get("hardware_tag") for c, h in heads.items()},
             "changed_since_arm": changed,
         }
 
@@ -803,14 +785,13 @@ class RecordingManager:
 
     def arm_burst(self, key: str, fps: float,
                   duration_s: float | None = None,
-                  frames: int | None = None,
-                  allow_unverified_alignment: bool = False) -> dict[str, Any]:
+                  frames: int | None = None) -> dict[str, Any]:
         with self._lock:
             self._require_free(BURST)
             plan = self.plan(key, fps, duration_s)
-            context = self.arm_context(plan, allow_unverified_alignment)
             self._apply_rate(plan)
             try:
+                context = self.arm_context(plan)
                 self._arm_reduction(plan)
                 out = self.burst.arm(plan, frames=frames, context=context)
             except BaseException:
@@ -865,14 +846,13 @@ class RecordingManager:
                        duration_s: float | None = None,
                        internal_ok: bool = False,
                        max_drop_fraction: float | None = None,
-                       slots: int | None = None,
-                       allow_unverified_alignment: bool = False) -> dict[str, Any]:
+                       slots: int | None = None) -> dict[str, Any]:
         with self._lock:
             self._require_free(CONTINUOUS)
             plan = self.plan(key, fps, duration_s)
-            context = self.arm_context(plan, allow_unverified_alignment)
             self._apply_rate(plan)
             try:
+                context = self.arm_context(plan)
                 self._arm_reduction(plan)
                 out = self.continuous.arm(
                     plan, slots=slots, internal_ok=internal_ok,

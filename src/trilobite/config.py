@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class StageConfig(BaseModel):
@@ -34,6 +34,22 @@ class CameraConfig(BaseModel):
 
     # Display label. Defaults to a title-cased cam_id.
     label: str | None = None
+
+    # Operator-assigned identity of this head's calibration-compatible optical
+    # setup: rig, head and optical configuration revision, e.g.
+    # "trilobite-rig1-left-optics-r1". It is written per head into every
+    # recording's journal (geometry snapshots) and carried into calibration
+    # exports, so a later replay can tell which calibration fits which footage.
+    #
+    # Change it (a new revision) whenever something that affects geometry
+    # changes: the head itself, the main lens or its focus, the MLA (remount,
+    # shim, re-glue). Do NOT change it for a better fit of the same hardware --
+    # the calibration's own version and digests identify that.
+    #
+    # Leave it null when nobody has stated the identity. It is never inferred
+    # from cam_id, the libcamera index, folder names or serial numbers, and it
+    # is advisory: a missing or different tag warns, it never stops capture.
+    hardware_tag: str | None = None
 
     backend: Literal["picamera2", "replay", "synthetic"] = "picamera2"
 
@@ -210,6 +226,15 @@ class CameraConfig(BaseModel):
     synthetic_drift_px: float = 3.0
 
     pipeline: list[StageConfig] = Field(default_factory=list)
+
+    @field_validator("hardware_tag")
+    @classmethod
+    def _tag_is_a_stated_string_or_absent(cls, v: str | None) -> str | None:
+        # Blank means "not stated", never a tag: missing values must not match.
+        if v is None:
+            return None
+        v = str(v).strip()
+        return v or None
 
 
 class StorageConfig(BaseModel):

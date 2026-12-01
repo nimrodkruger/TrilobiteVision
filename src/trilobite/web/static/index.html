@@ -1629,33 +1629,6 @@ function renderActions(opts) {
     + "Unticked every time, deliberately: this is a decision, not a preference.";
   internal.innerHTML = `<input type="checkbox" id="rec-internal"> internal OK`;
   go.appendChild(internal);
-  const unverified = document.createElement("label");
-  unverified.title = "Arm even though a head's MLA alignment is flagged as "
-    + "unverified. Unticked every time; the journal records that you did.";
-  unverified.innerHTML = `<input type="checkbox" id="rec-unverified"> unverified alignment OK`;
-  go.appendChild(unverified);
-  const confirmBtn = document.createElement("button");
-  confirmBtn.textContent = "Confirm alignment";
-  confirmBtn.title = "State that each flagged head's MLA grid has been checked "
-    + "against the imagery. Editing the grid does not do this.";
-  confirmBtn.onclick = async () => {
-    const say = (t, c = "") => {
-      const el = $("#rec-arm-note");
-      if (el) { el.textContent = t; el.className = "note " + c; }
-    };
-    try {
-      const st = await jget("/api/alignment");
-      const flagged = Object.entries(st).filter(([, v]) => v.needs_realignment);
-      if (!flagged.length) { say("no head is flagged", "ok"); return; }
-      const why = flagged.map(([k, v]) => `${k}: ${v.reasons.join("; ")}`).join("\n");
-      if (!window.confirm(`I have checked the grid against the imagery.\n\n${why}`)) return;
-      for (const [cam] of flagged) {
-        await jsend(`/api/alignment/${cam}/confirm`, { note: "confirmed in the UI" });
-      }
-      say("alignment confirmed", "ok");
-    } catch (e) { say(e.message, "err"); }
-  };
-  go.appendChild(confirmBtn);
   for (const [id, label, title] of [
     ["rec-arm", "Arm", "Reserve the memory and the disk space, and fix the configuration."],
     ["rec-start", "Start", "Begins when every head is confirmed recording."],
@@ -1691,7 +1664,6 @@ function wireRecordingActions(row) {
     duration_s: REC_SEL.kind === "continuous"
       ? Number(($("#rec-duration") || {}).value) || null : null,
     internal_ok: !!($("#rec-internal") || {}).checked,
-    allow_unverified_alignment: !!($("#rec-unverified") || {}).checked,
   });
   row.querySelector("#rec-arm").onclick = async () => {
     try {

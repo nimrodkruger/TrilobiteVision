@@ -267,3 +267,43 @@ def write_integrity(root: Path | str) -> Path | None:
         "kind": "sizes at the moment the recorder finished",
         "files": files,
     })
+
+
+# -- software identity ------------------------------------------------------
+
+_SOFTWARE: dict[str, Any] | None = None
+
+
+def software_identity() -> dict[str, Any]:
+    """The git revision of the checkout this process runs from, computed once per process.
+
+    Once per process because the running code is what was imported at start-up: a checkout
+    updated afterwards is not what this process executes. `dirty` counts tracked files that
+    differ from the revision. Never raises; an unreadable checkout says why.
+    """
+    global _SOFTWARE
+    if _SOFTWARE is not None:
+        return dict(_SOFTWARE)
+    import subprocess
+    root = Path(__file__).resolve().parents[3]
+    out: dict[str, Any] = {"source": "git checkout of the running package", "path": str(root),
+                           "computed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                           "revision": None, "branch": None, "dirty_files": None}
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                              timeout=5, check=True).stdout.strip()
+    try:
+        out["revision"] = git("rev-parse", "HEAD")
+        out["branch"] = git("rev-parse", "--abbrev-ref", "HEAD")
+        status = git("status", "--porcelain", "--untracked-files=no")
+        out["dirty_files"] = len([ln for ln in status.splitlines() if ln.strip()])
+    except Exception as exc:  # noqa: BLE001 - no git, not a checkout, timeout
+        out["error"] = f"{type(exc).__name__}: {exc}"[:300]
+    try:
+        from importlib.metadata import version
+        out["package_version"] = version("trilobitevision")
+    except Exception:  # noqa: BLE001
+        out["package_version"] = None
+    _SOFTWARE = out
+    return dict(out)

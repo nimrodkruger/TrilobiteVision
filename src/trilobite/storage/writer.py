@@ -898,7 +898,6 @@ class SessionWriter:
         tag: str = "still",
         label: str | None = None,
         controls: dict[str, Any] | None = None,
-        alignment: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Write a frame and the record of where it came from.
 
@@ -942,8 +941,7 @@ class SessionWriter:
                 self._counter += 1
                 n = self._counter
             return self._save_still_admitted(
-                frame, generation, n, camera_info, tag, label, controls,
-                alignment)
+                frame, generation, n, camera_info, tag, label, controls)
         finally:
             self.done()
 
@@ -956,7 +954,6 @@ class SessionWriter:
         tag: str,
         label: str | None,
         controls: dict[str, Any] | None,
-        alignment: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
 
         # cam_id leads the filename after the tag, so a directory listing sorts
@@ -1060,10 +1057,6 @@ class SessionWriter:
                 "sensor_metadata": _jsonable(frame.meta),
                 "controls": _controls_block(controls, frame.meta),
                 "camera": _jsonable(camera_info or {}),
-                # Whether the grid in `pipeline` can be relied on. A partial
-                # re-alignment after a sensor change is recorded as unverified
-                # here, on the still, rather than only in a log line.
-                "alignment": _jsonable(alignment or {}),
             },
 
             # Frozen at execution, or `ran: false` naming what was bypassed.
@@ -1142,7 +1135,6 @@ class SessionWriter:
                 ("rotate_deg", "flip_horizontal", "flip_vertical")
                 if (camera_info or {}).get(k) is not None},
             "pipeline": sidecar["pipeline"],
-            "alignment": _jsonable(alignment or {}),
             "controls": sidecar["acquisition"]["controls"],
         }
         ledger.append_ledger(self.session_dir, ledger_row)

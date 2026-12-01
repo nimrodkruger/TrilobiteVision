@@ -5,7 +5,7 @@ failure the pilot actually showed rather than against the fix:
 
   1  video journals carried no MLA or crop snapshot
   2  journal orientation 0 degrees against a configuration at 90
-  3  the MLA alignment was unverified after a sensor change and nothing said so
+  3  the arm-time snapshot predated the requested frame rate
   4  session.json was read as if it described the recordings
   5  exposure and gain were absent from the video journals
   6  right-hand stills were zero bytes, with nothing to say what they were
@@ -90,12 +90,9 @@ def make_manager(writer, *, orientation=None, snapshot=None, gate=None,
     if snapshot is not False:
         m.snapshot_provider = snapshot or (lambda cam: {
             "cam_id": cam, "orientation": {"rotate_deg": 90},
-            "mla": dict(GRID), "controls_requested": {"ExposureTime": 16000},
-            "alignment": {"needs_realignment": False}})
+            "mla": dict(GRID), "controls_requested": {"ExposureTime": 16000}})
     if live is not None:
         m.orientation_provider = live
-    if gate is not None:
-        m.alignment_gate = gate
     return m
 
 
@@ -195,32 +192,32 @@ def test_the_registered_orientation_is_not_changed_under_a_running_recording(wri
     m.stop_continuous()
 
 
-# -- 3: the unverified alignment --------------------------------------------
+# -- 3: the arm-time snapshot -----------------------------------------------
 
 
-def test_recording_is_refused_while_the_alignment_is_flagged(writer):
-    m = make_manager(writer, gate=lambda heads: [
-        "left: the sensor changed since this alignment was saved"])
-    with pytest.raises(RuntimeError, match="alignment has not been verified"):
-        m.arm_continuous("raw16", 30.0)
-    with pytest.raises(RuntimeError, match="alignment has not been verified"):
-        m.arm_burst("raw16", 30.0, frames=4)
-    assert m.continuous.state == "idle"
+def test_the_arm_snapshot_is_taken_after_the_frame_rate_is_requested(writer):
+    """The journals of 30 November showed the previous recording's frame duration
+    at arm and the real one at Start."""
+    requested: dict = {}
+    m = make_manager(writer, snapshot=lambda cam: {
+        "cam_id": cam, "orientation": {"rotate_deg": 90}, "mla": dict(GRID),
+        "controls_requested": dict(requested)})
 
+    def rate(cam, fps):
+        requested["FrameDurationLimits"] = [int(1e6 / (fps or 30.0))] * 2
+        return fps or 30.0
 
-def test_the_override_is_per_call_and_the_journal_says_it_was_used(writer):
-    m = make_manager(writer, gate=lambda heads: ["left: unverified"])
-    m.arm_continuous("raw16", 30.0, allow_unverified_alignment=True)
-    m.start_continuous.__self__.continuous.start()
+    m.rate_setter = rate
+    m.arm_continuous("raw16", 10.0)
+    m.continuous.start()
     m.continuous.offer("left", pixels(), meta(1))
     out = m.stop_continuous()
-    assert out["alignment_gate"] == {
-        "blocked": True, "reasons": ["left: unverified"], "overridden": True}
-    # Not remembered: the next arm is refused again.
-    with pytest.raises(RuntimeError):
-        m.arm_continuous("raw16", 30.0)
+    head = out["geometry"]["heads"]["left"]
+    assert head["controls_requested"]["FrameDurationLimits"] == [100000, 100000]
+    assert "alignment_gate" not in out
 
 
+# -- 4: session.json --------------------------------------------------------
 # -- 4: session.json --------------------------------------------------------
 
 
@@ -288,17 +285,15 @@ def _frame(cam="right", seq=1):
 def test_a_saved_still_is_in_the_ledger_with_its_size_hash_and_geometry(tmp_path):
     cfg = StorageConfig(root=str(tmp_path / "i"), reserve_mb=1, internal_reserve_mb=1)
     w = SessionWriter(cfg, tmp_path / "i")
-    out = w.save_still(_frame(), camera_info={"rotate_deg": 90}, tag="raw",
-                       alignment={"needs_realignment": True, "reasons": ["x"]})
+    out = w.save_still(_frame(), camera_info={"rotate_deg": 90}, tag="raw")
     rows = [json.loads(line) for line in
             (w.session_dir / LEDGER_NAME).read_text().splitlines()]
     assert [r["stage"] for r in rows] == ["image", "sidecar"]
     assert rows[0]["bytes"] == Path(out["image"]).stat().st_size
     assert len(rows[0]["sha256"]) == 64
     assert rows[0]["orientation"] == {"rotate_deg": 90}
-    assert rows[0]["alignment"]["needs_realignment"] is True
     side = json.loads(Path(out["metadata"]).read_text())
-    assert side["acquisition"]["alignment"]["reasons"] == ["x"]
+    assert "alignment" not in side["acquisition"]
 
 
 def test_a_failed_still_leaves_no_zero_byte_file_named_like_data(tmp_path, monkeypatch):
@@ -543,57 +538,32 @@ def test_turning_a_camera_after_start_reaches_the_next_recording(tmp_path):
     assert out["plan"]["orientation"]["left"]["rotate_deg"] == 270
 
 
-def test_a_flagged_alignment_gates_recording_until_the_operator_confirms(tmp_path):
-    app, ext = _app(tmp_path)
-    app.start()
-    try:
-        app.writer.retarget(ext)
-        left = app.cameras["left"]
-        left.flag_alignment(["the sensor changed; the saved alignment was not restored"])
-        with pytest.raises(RuntimeError, match="alignment has not been verified"):
-            app.recording.arm_continuous("raw16", 20.0)
-        # Editing the grid is a PARTIAL re-alignment and does not clear the flag.
-        left.mla_stage().params.pitch_px = 105.5
-        assert left.alignment_record()["grid_edited_since_flag"] is True
-        assert left.alignment_record()["needs_realignment"] is True
-        with pytest.raises(RuntimeError):
-            app.recording.arm_continuous("raw16", 20.0)
-        # Stills are not refused -- the operator needs them to re-align -- but
-        # they say so.
-        still = left.capture_still(raw=True, tag="raw")
-        assert still["acquisition"]["alignment"]["needs_realignment"] is True
+def test_an_unnegotiated_raw_format_is_not_a_sensor_change():
+    from trilobite.app import _identity_differences
 
-        left.confirm_alignment("checked against the flat field")
-        app.recording.arm_continuous("raw16", 20.0)
-        app.recording.start_continuous()
-        time.sleep(0.6)
-        out = app.recording.stop_continuous()
-    finally:
-        app.stop()
-    head = out["geometry"]["heads"]["left"]["alignment"]
-    assert head["needs_realignment"] is False
-    assert head["confirmed_note"] == "checked against the flat field"
-    assert out["alignment_gate"]["blocked"] is False
+    saved = {"model": "imx296", "raw_format": "unknown", "frame_shape": [1088, 1456]}
+    live = {"model": "imx296", "raw_format": "R16", "frame_shape": [1088, 1456]}
+    assert _identity_differences(saved, live) == []
+    assert _identity_differences(live, saved) == []
+    assert _identity_differences(saved, {**live, "model": "imx477"})
 
 
-def test_the_flag_survives_a_restart_through_the_state_file(tmp_path):
-    from trilobite.app import Application as _  # noqa: F401
+def test_state_saved_before_negotiation_restores_the_grid(tmp_path):
+    """The false flag of 30 November: the saved grid must come back."""
     app, _ext = _app(tmp_path)
     app.start()
     try:
-        app.cameras["left"].flag_alignment(["unverified after sensor change"])
-        saved = app.cameras["left"].state_snapshot()
+        left = app.cameras["left"]
+        left.mla_stage().params.offset_x = 7.0
+        saved = left.state_snapshot()
+        assert "alignment_unverified" not in saved
+        saved["sensor_identity"]["raw_format"] = "unknown"
+        left.mla_stage().params.offset_x = 0.0
+        left.apply_state(saved)
+        assert left.mla_stage().params.offset_x == 7.0
+        assert left.sensor_changed == []
     finally:
         app.stop()
-    app2, _ext2 = _app(tmp_path / "again")
-    app2.start()
-    try:
-        assert app2.cameras["left"].alignment_unverified == []
-        app2.cameras["left"].apply_state(saved)
-        assert app2.cameras["left"].alignment_unverified == [
-            "unverified after sensor change"]
-    finally:
-        app2.stop()
 
 
 def test_session_json_is_labelled_as_the_initial_state(tmp_path):

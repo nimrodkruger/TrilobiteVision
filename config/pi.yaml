@@ -24,6 +24,10 @@ storage:
 cameras:
   - cam_id: left
     label: Left camera
+    # Optical-setup identity (rig, head, optics revision), written into every
+    # recording and calibration export. Bump the revision after any head, lens,
+    # focus or MLA change; leave unset (null) if nobody has stated it. Advisory.
+    # hardware_tag: trilobite-rig1-left-optics-r1
     backend: picamera2
     index: 0
     full_resolution: [1456, 1088]     # IMX296 native, BEFORE any rotation
@@ -132,6 +136,7 @@ cameras:
 
   - cam_id: right
     label: Right camera
+    # hardware_tag: trilobite-rig1-right-optics-r1
     backend: picamera2
     index: 1
     full_resolution: [1456, 1088]     # IMX296 native, BEFORE any rotation

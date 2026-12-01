@@ -203,6 +203,8 @@ use it", and it is worth crossing deliberately.
 #### 6. Run it
 
 ```bash
+cd TrilobiteVision/
+source ~/.venvs/trilobite/bin/activate
 python -m trilobite --config config/pi.yaml
 ```
 
